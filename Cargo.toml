@@ -1,0 +1,77 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/trojan-proto",
+    "crates/ws-lite",
+    "crates/smux-shaped",
+    "crates/transport-tls",
+    "bins/trojan-rs",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+
+[workspace.dependencies]
+# Internal crates
+trojan-proto = { path = "crates/trojan-proto" }
+ws-lite = { path = "crates/ws-lite" }
+smux-shaped = { path = "crates/smux-shaped" }
+transport-tls = { path = "crates/transport-tls" }
+
+# Async runtime & IO
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+bytes = "1"
+futures-util = "0.3"
+socket2 = "0.5"
+
+# Errors & logging
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Crypto, secrets & RNG
+sha2 = "0.10"
+sha1 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+subtle = "2"
+zeroize = { version = "1", features = ["derive"] }
+secrecy = "0.10"
+rand = "0.9"
+rand_chacha = "0.9"
+
+# TLS (default aws-lc-rs controlled by transport-tls features; tls-ring optional)
+rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+webpki-roots = "0.26"
+rustls-native-certs = "0.8"
+rcgen = "0.13"
+
+# Config & CLI
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+
+# Testing
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
+panic = "abort"
+codegen-units = 1

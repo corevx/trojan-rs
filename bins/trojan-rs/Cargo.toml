@@ -1,0 +1,42 @@
+[package]
+name = "trojan-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["tls-aws-lc-rs"]
+tls-aws-lc-rs = ["transport-tls/tls-aws-lc-rs"]
+tls-ring = ["transport-tls/tls-ring"]
+
+[dependencies]
+bytes.workspace = true
+clap.workspace = true
+hex.workspace = true
+rand.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+smux-shaped.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+transport-tls.workspace = true
+trojan-proto.workspace = true
+ws-lite.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+rcgen.workspace = true
+sha1.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

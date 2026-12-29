@@ -1,0 +1,741 @@
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use rand::RngCore;
+use sha1::{Digest, Sha1};
+use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{oneshot, watch};
+
+use smux_shaped::{Config as SmuxConfig, Session as SmuxSession, ShapingConfig as SmuxShaping, Version as SmuxVersion};
+use transport_tls::{ClientTlsOptions, TlsClientConnector, cert_sha256_hex};
+use trojan_proto::{
+    BindCode, Command, ReverseFrame, TargetAddr, UserHash, build_request_header,
+    build_reverse_header, build_udp_associate_header, encode_udp_packet, read_frame,
+    read_udp_packet, write_frame,
+};
+use trojan_rs::client::{ReverseForwardParams, run_reverse_forward_once};
+use trojan_rs::config::{AppConfig, ReverseUserConfig, RunType, SecretField};
+use trojan_rs::server::{RunningServer, start_server};
+use ws_lite::{ClientConfig as WsClientConfig, connect as ws_connect};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn gen_self_signed_cert(dir: &Path, san: &str) -> TestResult<(String, String, String)> {
+    let certified = rcgen::generate_simple_self_signed(vec![san.to_owned()])?;
+    let cert_pem = certified.cert.pem();
+    let key_pem = certified.key_pair.serialize_pem();
+    let leaf_sha256 = cert_sha256_hex(certified.cert.der());
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert_pem)?;
+    std::fs::write(&key_path, key_pem)?;
+    Ok((
+        cert_path.display().to_string(),
+        key_path.display().to_string(),
+        leaf_sha256,
+    ))
+}
+
+async fn pick_free_port() -> TestResult<u16> {
+    let l = TcpListener::bind("127.0.0.1:0").await?;
+    Ok(l.local_addr()?.port())
+}
+
+async fn spawn_echo_server() -> TestResult<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                loop {
+                    match s.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Some(chunk) = buf.get(..n)
+                                && s.write_all(chunk).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Ok((addr, handle))
+}
+
+async fn base_server_cfg(cert: String, key: String, pw: &str) -> TestResult<AppConfig> {
+    let mut cfg = AppConfig {
+        run_type: RunType::Server,
+        local_addr: "127.0.0.1".to_owned(),
+        local_port: pick_free_port().await?,
+        password: vec![SecretField::from(pw)],
+        handshake_timeout_secs: 5,
+        ..Default::default()
+    };
+    cfg.ssl.cert = cert;
+    cfg.ssl.key = key;
+    cfg.ssl.cert_check_rate = 1;
+    Ok(cfg)
+}
+
+fn make_tls_connector(sni: &str, verify: bool, pin: Option<String>) -> TestResult<TlsClientConnector> {
+    let mut opts = ClientTlsOptions::new(sni);
+    opts.verify_tls = verify;
+    opts.cert_pin_sha256 = pin;
+    opts.handshake_timeout = Duration::from_secs(5);
+    Ok(TlsClientConnector::new(&opts)?)
+}
+
+async fn verify_echo<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, payload: &[u8]) -> TestResult {
+    s.write_all(payload).await?;
+    s.flush().await?;
+    let mut out = vec![0u8; payload.len()];
+    s.read_exact(&mut out).await?;
+    if out != payload {
+        return Err("echo mismatch".into());
+    }
+    Ok(())
+}
+
+async fn start_with_shutdown(cfg: AppConfig) -> TestResult<(RunningServer, watch::Sender<bool>)> {
+    let (tx, _rx) = watch::channel(false);
+    let srv = start_server(cfg, tx.clone()).await?;
+    Ok((srv, tx))
+}
+
+/// Raw RFC 6455 masked client that sends **non-UTF-8 binary payload inside TextFrame(0x1)**
+/// to emulate legacy `frpbin` / `trojan-go v1.1.0` `ws_plain` peers.
+async fn send_ws_v110_text_frame<S: AsyncWrite + Unpin>(stream: &mut S, payload: &[u8]) -> TestResult {
+    let mut mask = [0u8; 4];
+    rand::rng().fill_bytes(&mut mask);
+    let mut frame = Vec::with_capacity(payload.len() + 14);
+    frame.push(0x81); // FIN=1, opcode=Text(0x1)
+    let len = payload.len();
+    if len <= 125 {
+        frame.push(0x80 | (len as u8));
+    } else if len <= usize::from(u16::MAX) {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (i, &b) in payload.iter().enumerate() {
+        let m = mask.get(i & 3).copied().unwrap_or(0);
+        frame.push(b ^ m);
+    }
+    stream.write_all(&frame).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn read_ws_server_frame<S: AsyncRead + Unpin>(stream: &mut S) -> TestResult<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 2];
+    stream.read_exact(&mut hdr).await?;
+    let [b0, b1] = hdr;
+    let opcode = b0 & 0x0f;
+    let len7 = b1 & 0x7f;
+    let len: usize = if len7 <= 125 {
+        usize::from(len7)
+    } else if len7 == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext).await?;
+        usize::from(u16::from_be_bytes(ext))
+    } else {
+        let mut ext = [0u8; 8];
+        stream.read_exact(&mut ext).await?;
+        usize::try_from(u64::from_be_bytes(ext))?
+    };
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await?;
+    Ok((opcode, payload))
+}
+
+#[tokio::test]
+async fn trojan_connect_tls_wss_udp() -> TestResult {
+    let dir = TempDir::new()?;
+    let (cert, key, pin) = gen_self_signed_cert(dir.path(), "localhost")?;
+    let (echo_addr, echo_task) = spawn_echo_server().await?;
+
+    let mut cfg = base_server_cfg(cert, key, "secret-pw").await?;
+    cfg.websocket.enabled = true;
+    cfg.websocket.path = "/ws".to_owned();
+    let (srv, _tx) = start_with_shutdown(cfg).await?;
+    let tls_addr = srv.tls_addr.ok_or("missing tls_addr")?;
+    let user_hash = UserHash::from_password("secret-pw");
+
+    // 1. Direct TLS Trojan Connect with cert_pin_sha256.
+    let conn = make_tls_connector("localhost", false, Some(pin.clone()))?;
+    let tcp = TcpStream::connect(tls_addr).await?;
+    let mut tls = conn.connect(tcp, None).await?;
+    let hdr = build_request_header(
+        &user_hash,
+        Command::Connect,
+        &TargetAddr::from_ip_port(echo_addr.ip(), echo_addr.port()),
+    )?;
+    tls.write_all(&hdr).await?;
+    verify_echo(&mut tls, b"hello-tls-connect").await?;
+    drop(tls);
+
+    // 2. WSS Trojan Connect on the SAME port (demux).
+    let tcp = TcpStream::connect(tls_addr).await?;
+    let tls = conn.connect(tcp, None).await?;
+    let ws_cfg = WsClientConfig::new("localhost", "/ws");
+    let mut ws = ws_connect(tls, &ws_cfg).await?;
+    ws.write_all(&hdr).await?;
+    verify_echo(&mut ws, b"hello-wss-connect").await?;
+    drop(ws);
+
+    // 3. Wrong cert pin must be rejected.
+    let bad_pin = "00".repeat(32);
+    let bad_conn = make_tls_connector("localhost", false, Some(bad_pin))?;
+    let tcp = TcpStream::connect(tls_addr).await?;
+    assert!(bad_conn.connect(tcp, None).await.is_err());
+
+    // 4. UDP Associate round-trip over TLS.
+    let udp_echo = UdpSocket::bind("127.0.0.1:0").await?;
+    let udp_addr = udp_echo.local_addr()?;
+    let udp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        if let Ok((n, from)) = udp_echo.recv_from(&mut buf).await
+            && let Some(data) = buf.get(..n)
+        {
+            let _ = udp_echo.send_to(data, from).await;
+        }
+    });
+    let tcp = TcpStream::connect(tls_addr).await?;
+    let mut tls = conn.connect(tcp, None).await?;
+    let udp_hdr = build_udp_associate_header(&user_hash)?;
+    let pkt = encode_udp_packet(&TargetAddr::from_ip_port(udp_addr.ip(), udp_addr.port()), b"udp-ping")?;
+    tls.write_all(&udp_hdr).await?;
+    tls.write_all(&pkt).await?;
+    tls.flush().await?;
+    let reply = tokio::time::timeout(Duration::from_secs(5), read_udp_packet(&mut tls)).await??;
+    assert_eq!(reply.payload.as_ref(), b"udp-ping");
+    let _ = udp_task.await;
+
+    srv.shutdown_and_wait().await;
+    echo_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn ws_plain_v110_non_utf8_text_frame_compat() -> TestResult {
+    let dir = TempDir::new()?;
+    let (cert, key, _) = gen_self_signed_cert(dir.path(), "localhost")?;
+    let (echo_addr, echo_task) = spawn_echo_server().await?;
+
+    let mut cfg = base_server_cfg(cert, key, "v110-pw").await?;
+    cfg.websocket.plain = true;
+    cfg.websocket.path = "/".to_owned();
+    let (srv, _tx) = start_with_shutdown(cfg).await?;
+    let ws_addr = srv.plain_ws_addr.ok_or("missing plain_ws_addr")?;
+
+    let mut tcp = TcpStream::connect(ws_addr).await?;
+    let key_b64 = BASE64.encode(b"0123456789abcdef");
+    let req = format!(
+        "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key_b64}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    tcp.write_all(req.as_bytes()).await?;
+    tcp.flush().await?;
+
+    let mut resp_buf = [0u8; 512];
+    let n = tcp.read(&mut resp_buf).await?;
+    let resp = std::str::from_utf8(resp_buf.get(..n).unwrap_or(&[]))?;
+    assert!(resp.contains("101 Switching Protocols"));
+    let mut sha = Sha1::new();
+    sha.update(key_b64.as_bytes());
+    sha.update(ws_lite::WS_GUID.as_bytes());
+    let expected_accept = BASE64.encode(sha.finalize());
+    assert!(resp.contains(&expected_accept));
+
+    // Send Trojan header + INVALID UTF-8 bytes ([0xFF, 0xFE, 0x80, 0xC0]) inside TextFrame(0x1)!
+    let user_hash = UserHash::from_password("v110-pw");
+    let mut payload = build_request_header(
+        &user_hash,
+        Command::Connect,
+        &TargetAddr::from_ip_port(echo_addr.ip(), echo_addr.port()),
+    )?
+    .to_vec();
+    let binary_msg = [0xffu8, 0xfe, 0x80, 0xc0, 0x01, 0x02, 0x00, 0x99];
+    payload.extend_from_slice(&binary_msg);
+
+    send_ws_v110_text_frame(&mut tcp, &payload).await?;
+
+    let (opcode, echoed) = tokio::time::timeout(Duration::from_secs(5), read_ws_server_frame(&mut tcp)).await??;
+    assert_eq!(opcode, 0x02, "server must always write BinaryFrame(0x2)");
+    assert_eq!(echoed, binary_msg);
+
+    srv.shutdown_and_wait().await;
+    echo_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn reverse_lifecycle_acl_shared_registry_v2_shaping_and_preempt() -> TestResult {
+    let dir = TempDir::new()?;
+    let (cert, key, pin) = gen_self_signed_cert(dir.path(), "localhost")?;
+    let (echo_addr, echo_task) = spawn_echo_server().await?;
+    let rev_port = pick_free_port().await?;
+    let rev_port2 = pick_free_port().await?;
+    let ws_plain_port = pick_free_port().await?;
+
+    let mut cfg = base_server_cfg(cert, key, "non-reverse-pw").await?;
+    cfg.websocket.enabled = true;
+    cfg.websocket.plain_port = ws_plain_port;
+    cfg.websocket.path = "/".to_owned();
+    cfg.reverse.enabled = true;
+    cfg.reverse.idle_timeout = 10;
+    cfg.reverse.preempt_min_interval_secs = 0;
+    cfg.reverse.users = vec![ReverseUserConfig {
+        name: Some("agent1".to_owned()),
+        password: SecretField::from("rev-pw"),
+        allow_ports: vec![format!("{rev_port}-{rev_port}"), format!("{rev_port2}")],
+        bind_host: "127.0.0.1".to_owned(),
+        max_listeners: 1,
+        same_user_preempt: Some(false),
+    }];
+    cfg.shaping.frame_min = 4096;
+    cfg.shaping.frame_max = 16384;
+    cfg.shaping.keepalive_jitter = 0.2;
+
+    let (srv, shut_tx) = start_with_shutdown(cfg.clone()).await?;
+    let tls_addr = srv.tls_addr.ok_or("missing tls_addr")?;
+    let plain_addr = srv.plain_ws_addr.ok_or("missing plain_ws_addr")?;
+    let tls_conn = Arc::new(make_tls_connector("localhost", false, Some(pin.clone()))?);
+    let rev_hash = Arc::new(UserHash::from_password("rev-pw"));
+    let non_rev_hash = Arc::new(UserHash::from_password("non-reverse-pw"));
+
+    // 1. Privileged port (<1024) refused with CodeACL.
+    assert_eq!(
+        try_raw_reverse_bind(tls_addr, &tls_conn, &rev_hash, 80, false).await?,
+        BindCode::Acl
+    );
+    // 2. Unauthorized port refused with CodeACL.
+    let unauth_port = pick_free_port().await?;
+    assert_eq!(
+        try_raw_reverse_bind(tls_addr, &tls_conn, &rev_hash, unauth_port, false).await?,
+        BindCode::Acl
+    );
+    // 3. Valid Trojan user NOT in reverse.users refused with CodeACL.
+    assert_eq!(
+        try_raw_reverse_bind(tls_addr, &tls_conn, &non_rev_hash, rev_port, false).await?,
+        BindCode::Acl
+    );
+
+    // 4. Reverse v1 over TLS with frameshape: bind + forward echo.
+    let (c1_shut_tx, c1_shut_rx) = watch::channel(false);
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let params = ReverseForwardParams {
+        remote_addr: tls_addr.to_string(),
+        remote_port: rev_port,
+        target: echo_addr.to_string(),
+        user_hash: Arc::clone(&rev_hash),
+        tls_connector: Some(Arc::clone(&tls_conn)),
+        ws_cfg: None,
+        use_v2: false,
+        idle_timeout_secs: 10,
+        stream_buffer: 262_144,
+        stream_idle: None,
+        max_conns: 128,
+        shaping: SmuxShaping {
+            frame_min: 4096,
+            frame_max: 16384,
+            keepalive_jitter: 0.2,
+        },
+        shutdown_rx: c1_shut_rx,
+    };
+    let c1_task = tokio::spawn(async move {
+        let _ = run_reverse_forward_once(&params, Some(ready_tx)).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await??
+        .map_err(|e| format!("client1 ready failed: {e}"))?;
+
+    // Verify forwarding over the bound reverse port (large payload exercises frameshape).
+    let mut visitor = TcpStream::connect(format!("127.0.0.1:{rev_port}")).await?;
+    let big = vec![0x5au8; 64 * 1024];
+    verify_echo(&mut visitor, &big).await?;
+    drop(visitor);
+
+    // 5. Shared PortRegistry: trying to bind the SAME port via ws_plain MUST fail with CodeInUse!
+    let ws_code = try_raw_ws_reverse_bind(plain_addr, &rev_hash, rev_port).await?;
+    assert_eq!(ws_code, BindCode::InUse);
+
+    // 6. Disconnect c1 -> port MUST be released immediately and rebindable via ReverseV2 (smux v2)!
+    let _ = c1_shut_tx.send(true);
+    let _ = c1_task.await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(srv.registry.active_ports(), 0);
+
+    let (c2_shut_tx, c2_shut_rx) = watch::channel(false);
+    let (ready2_tx, ready2_rx) = oneshot::channel();
+    let params2 = ReverseForwardParams {
+        remote_addr: plain_addr.to_string(),
+        remote_port: rev_port,
+        target: echo_addr.to_string(),
+        user_hash: Arc::clone(&rev_hash),
+        tls_connector: None,
+        ws_cfg: Some(Arc::new(WsClientConfig::new("localhost", "/"))),
+        use_v2: true, // Cmd=0x05 -> smux v2!
+        idle_timeout_secs: 10,
+        stream_buffer: 262_144,
+        stream_idle: None,
+        max_conns: 128,
+        shaping: SmuxShaping::default(),
+        shutdown_rx: c2_shut_rx,
+    };
+    let c2_task = tokio::spawn(async move {
+        let _ = run_reverse_forward_once(&params2, Some(ready2_tx)).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), ready2_rx)
+        .await??
+        .map_err(|e| format!("client2 v2 ready failed: {e}"))?;
+
+    let mut visitor2 = TcpStream::connect(format!("127.0.0.1:{rev_port}")).await?;
+    verify_echo(&mut visitor2, b"hello-smux-v2-over-ws-plain").await?;
+    drop(visitor2);
+
+    let _ = c2_shut_tx.send(true);
+    let _ = c2_task.await;
+    let _ = shut_tx.send(true);
+    srv.wait().await;
+    echo_task.abort();
+
+    // 7. Test same_user_preempt = true end-to-end.
+    let mut preempt_cfg = cfg;
+    preempt_cfg.local_port = pick_free_port().await?;
+    preempt_cfg.websocket.plain_port = 0;
+    preempt_cfg.reverse.same_user_preempt = true;
+    preempt_cfg.reverse.preempt_min_interval_secs = 0;
+    if let Some(u) = preempt_cfg.reverse.users.first_mut() {
+        u.same_user_preempt = Some(true);
+    }
+    let (srv2, _tx2) = start_with_shutdown(preempt_cfg).await?;
+    let tls2 = srv2.tls_addr.ok_or("missing tls2")?;
+    let (echo2, echo2_task) = spawn_echo_server().await?;
+
+    let (p1_shut_tx, p1_shut_rx) = watch::channel(false);
+    let (pr1_tx, pr1_rx) = oneshot::channel();
+    let p1 = ReverseForwardParams {
+        remote_addr: tls2.to_string(),
+        remote_port: rev_port,
+        target: echo2.to_string(),
+        user_hash: Arc::clone(&rev_hash),
+        tls_connector: Some(Arc::clone(&tls_conn)),
+        ws_cfg: None,
+        use_v2: false,
+        idle_timeout_secs: 10,
+        stream_buffer: 262_144,
+        stream_idle: None,
+        max_conns: 128,
+        shaping: SmuxShaping::default(),
+        shutdown_rx: p1_shut_rx,
+    };
+    let p1_task = tokio::spawn(async move {
+        let _ = run_reverse_forward_once(&p1, Some(pr1_tx)).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), pr1_rx)
+        .await??
+        .map_err(|e| format!("p1 failed: {e}"))?;
+
+    // Second session of same user preempts first!
+    let (p2_shut_tx, p2_shut_rx) = watch::channel(false);
+    let (pr2_tx, pr2_rx) = oneshot::channel();
+    let p2 = ReverseForwardParams {
+        remote_addr: tls2.to_string(),
+        remote_port: rev_port,
+        target: echo2.to_string(),
+        user_hash: Arc::clone(&rev_hash),
+        tls_connector: Some(Arc::clone(&tls_conn)),
+        ws_cfg: None,
+        use_v2: false,
+        idle_timeout_secs: 10,
+        stream_buffer: 262_144,
+        stream_idle: None,
+        max_conns: 128,
+        shaping: SmuxShaping::default(),
+        shutdown_rx: p2_shut_rx,
+    };
+    let p2_task = tokio::spawn(async move {
+        let _ = run_reverse_forward_once(&p2, Some(pr2_tx)).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), pr2_rx)
+        .await??
+        .map_err(|e| format!("p2 preempt failed: {e}"))?;
+
+    // Old session should exit cleanly and MUST NOT drop new owner's port!
+    let _ = tokio::time::timeout(Duration::from_secs(3), p1_task).await;
+    let mut vp = TcpStream::connect(format!("127.0.0.1:{rev_port}")).await?;
+    verify_echo(&mut vp, b"after-preempt-alive").await?;
+    drop(vp);
+    let _ = p1_shut_tx.send(true);
+    let _ = p2_shut_tx.send(true);
+    let _ = p2_task.await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(srv2.registry.active_ports(), 0);
+    srv2.shutdown_and_wait().await;
+    echo2_task.abort();
+    Ok(())
+}
+
+async fn try_raw_reverse_bind(
+    tls_addr: SocketAddr,
+    tls_conn: &TlsClientConnector,
+    user_hash: &UserHash,
+    port: u16,
+    use_v2: bool,
+) -> TestResult<BindCode> {
+    let tcp = TcpStream::connect(tls_addr).await?;
+    let mut tls = tls_conn.connect(tcp, None).await?;
+    let hdr = build_reverse_header(user_hash, port, use_v2)?;
+    tls.write_all(&hdr).await?;
+    tls.flush().await?;
+    let scfg = SmuxConfig {
+        version: if use_v2 { SmuxVersion::V2 } else { SmuxVersion::V1 },
+        ..Default::default()
+    };
+    let sess = SmuxSession::server(tls, scfg)?;
+    let mut ctrl = tokio::time::timeout(Duration::from_secs(5), sess.accept_stream()).await??;
+    write_frame(&mut ctrl, &ReverseFrame::BindReq { port, flags: 0, reserved: 0 }).await?;
+    ctrl.flush().await?;
+    let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut ctrl)).await??;
+    sess.close().await;
+    match frame {
+        ReverseFrame::BindResp { code, .. } => Ok(code),
+        other => Err(format!("unexpected frame: {other:?}").into()),
+    }
+}
+
+async fn try_raw_ws_reverse_bind(
+    ws_addr: SocketAddr,
+    user_hash: &UserHash,
+    port: u16,
+) -> TestResult<BindCode> {
+    let tcp = TcpStream::connect(ws_addr).await?;
+    let mut ws = ws_connect(tcp, &WsClientConfig::new("localhost", "/")).await?;
+    let hdr = build_reverse_header(user_hash, port, false)?;
+    ws.write_all(&hdr).await?;
+    ws.flush().await?;
+    let sess = SmuxSession::server(ws, SmuxConfig::default())?;
+    let mut ctrl = tokio::time::timeout(Duration::from_secs(5), sess.accept_stream()).await??;
+    write_frame(&mut ctrl, &ReverseFrame::BindReq { port, flags: 0, reserved: 0 }).await?;
+    ctrl.flush().await?;
+    let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut ctrl)).await??;
+    sess.close().await;
+    match frame {
+        ReverseFrame::BindResp { code, .. } => Ok(code),
+        other => Err(format!("unexpected frame: {other:?}").into()),
+    }
+}
+
+#[tokio::test]
+async fn anti_probe_timing_large_header_half_close_and_slowloris() -> TestResult {
+    let dir = TempDir::new()?;
+    let (cert, key, pin) = gen_self_signed_cert(dir.path(), "localhost")?;
+
+    // Fallback HTTP server echoing received header length and answering AFTER client half-close.
+    let fb_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fb_addr = fb_listener.local_addr()?;
+    let fb_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = fb_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut total = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match s.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Some(c) = buf.get(..n) {
+                                total.extend_from_slice(c);
+                            }
+                            if total.windows(4).any(|w| w == b"\r\n\r\n") && total.len() < 4096 {
+                                // Still reply cleanly after header end or wait for half-close.
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let body = format!("FALLBACK_LEN={}", total.len());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.flush().await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+
+    let mut cfg = base_server_cfg(cert, key, "probe-pw").await?;
+    cfg.websocket.enabled = true;
+    cfg.ssl.fallback_addr = fb_addr.ip().to_string();
+    cfg.ssl.fallback_port = fb_addr.port();
+    cfg.handshake_timeout_secs = 2;
+    cfg.max_handshake_concurrency = 32;
+
+    let (srv, _tx) = start_with_shutdown(cfg).await?;
+    let tls_addr = srv.tls_addr.ok_or("missing tls_addr")?;
+    let tls_conn = make_tls_connector("localhost", false, Some(pin))?;
+
+    // 1. Timing parity: `DEAD / HTTP/1.1` vs `GET / HTTP/1.1` must both fall back immediately (<500ms).
+    let t0 = Instant::now();
+    let r_dead = send_tls_and_read_all(tls_addr, &tls_conn, b"DEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n", true).await?;
+    let dead_dur = t0.elapsed();
+    let t1 = Instant::now();
+    let r_get = send_tls_and_read_all(tls_addr, &tls_conn, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", true).await?;
+    let get_dur = t1.elapsed();
+    assert!(r_dead.contains("FALLBACK_LEN="));
+    assert!(r_get.contains("FALLBACK_LEN="));
+    assert!(dead_dur < Duration::from_millis(500), "DEAD probe stalled: {dead_dur:?}");
+    assert!(get_dur < Duration::from_millis(500), "GET probe stalled: {get_dur:?}");
+
+    // 2. 4KB large HTTP header lossless fallback + client half-close response delivery.
+    let big_val = "x".repeat(4200);
+    let big_req = format!("GET / HTTP/1.1\r\nHost: localhost\r\nX-Big: {big_val}\r\n\r\n");
+    let r_big = send_tls_and_read_all(tls_addr, &tls_conn, big_req.as_bytes(), true).await?;
+    assert!(
+        r_big.contains(&format!("FALLBACK_LEN={}", big_req.len())),
+        "large header truncated! resp={r_big}"
+    );
+
+    // 3. Slowloris connections must NOT block normal Trojan connections.
+    let mut slow_tasks = Vec::new();
+    for _ in 0..8 {
+        slow_tasks.push(tokio::spawn(async move {
+            if let Ok(mut s) = TcpStream::connect(tls_addr).await {
+                let _ = s.write_all(&[0x16, 0x03]).await;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+            }
+        }));
+    }
+    let (echo_addr, echo_task) = spawn_echo_server().await?;
+    let tcp = TcpStream::connect(tls_addr).await?;
+    let mut tls = tls_conn.connect(tcp, None).await?;
+    let hdr = build_request_header(
+        &UserHash::from_password("probe-pw"),
+        Command::Connect,
+        &TargetAddr::from_ip_port(echo_addr.ip(), echo_addr.port()),
+    )?;
+    tls.write_all(&hdr).await?;
+    verify_echo(&mut tls, b"not-blocked-by-slowloris").await?;
+    drop(tls);
+    for t in slow_tasks {
+        t.abort();
+    }
+
+    srv.shutdown_and_wait().await;
+    fb_task.abort();
+    echo_task.abort();
+    Ok(())
+}
+
+async fn send_tls_and_read_all(
+    tls_addr: SocketAddr,
+    tls_conn: &TlsClientConnector,
+    req: &[u8],
+    half_close: bool,
+) -> TestResult<String> {
+    let tcp = TcpStream::connect(tls_addr).await?;
+    let mut tls = tls_conn.connect(tcp, None).await?;
+    tls.write_all(req).await?;
+    tls.flush().await?;
+    if half_close {
+        tls.shutdown().await?;
+    }
+    let mut out = Vec::new();
+    tls.read_to_end(&mut out).await?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[tokio::test]
+async fn cert_hot_reload_zero_drop_and_concurrency_stress() -> TestResult {
+    let dir = TempDir::new()?;
+    let (cert, key, pin1) = gen_self_signed_cert(dir.path(), "localhost")?;
+    let (echo_addr, echo_task) = spawn_echo_server().await?;
+
+    let mut cfg = base_server_cfg(cert.clone(), key.clone(), "reload-pw").await?;
+    cfg.ssl.cert_check_rate = 1;
+    let (srv, _tx) = start_with_shutdown(cfg).await?;
+    let tls_addr = srv.tls_addr.ok_or("missing tls_addr")?;
+    let resolver = srv.cert_resolver.clone().ok_or("missing cert_resolver")?;
+    let user_hash = UserHash::from_password("reload-pw");
+
+    // Keep an active connection open across cert rotation.
+    let conn1 = make_tls_connector("localhost", false, Some(pin1.clone()))?;
+    let mut active_tls = conn1.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    let hdr = build_request_header(
+        &user_hash,
+        Command::Connect,
+        &TargetAddr::from_ip_port(echo_addr.ip(), echo_addr.port()),
+    )?;
+    active_tls.write_all(&hdr).await?;
+    verify_echo(&mut active_tls, b"before-reload").await?;
+
+    // Rotate cert/key atomically on disk and reload.
+    let cert2 = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+    let pin2 = cert_sha256_hex(cert2.cert.der());
+    assert_ne!(pin1, pin2);
+    std::fs::write(&cert, cert2.cert.pem())?;
+    std::fs::write(&key, cert2.key_pair.serialize_pem())?;
+    let reloaded = resolver.reload_if_changed()?;
+    assert!(reloaded);
+    assert_eq!(resolver.active_leaf_sha256().as_deref(), Some(pin2.as_str()));
+
+    // Existing connection MUST remain alive; new connections see pin2 (and reject pin1).
+    verify_echo(&mut active_tls, b"after-reload-still-alive").await?;
+    let conn2 = make_tls_connector("localhost", false, Some(pin2))?;
+    let mut new_tls = conn2.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    new_tls.write_all(&hdr).await?;
+    verify_echo(&mut new_tls, b"new-conn-sees-new-cert").await?;
+    // Fresh client pinned to old cert MUST be rejected after rotation.
+    let conn1_fresh = make_tls_connector("localhost", false, Some(pin1))?;
+    assert!(conn1_fresh.connect(TcpStream::connect(tls_addr).await?, None).await.is_err());
+
+    drop(active_tls);
+    drop(new_tls);
+
+    // High-concurrency short-connection stress test (64 concurrent short TLS echoes).
+    let mut joins = Vec::new();
+    let conn2 = Arc::new(conn2);
+    for i in 0..64usize {
+        let c = Arc::clone(&conn2);
+        let h = hdr.clone();
+        joins.push(tokio::spawn(async move {
+            let mut s = c.connect(TcpStream::connect(tls_addr).await?, None).await?;
+            s.write_all(&h).await?;
+            let msg = format!("burst-{i}");
+            verify_echo(&mut s, msg.as_bytes()).await?;
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        }));
+    }
+    for j in joins {
+        j.await??;
+    }
+    assert_eq!(srv.registry.active_ports(), 0);
+
+    srv.shutdown_and_wait().await;
+    echo_task.abort();
+    Ok(())
+}

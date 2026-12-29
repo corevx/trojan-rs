@@ -1,0 +1,334 @@
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime};
+
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::sync::watch;
+
+use crate::error::TlsError;
+
+/// Parses one or more X.509 certificates from PEM bytes.
+pub fn load_certs_from_pem(pem_bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>, TlsError> {
+    let mut reader = Cursor::new(pem_bytes);
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(TlsError::Io)?;
+    if certs.is_empty() {
+        return Err(TlsError::NoCertificates);
+    }
+    Ok(certs)
+}
+
+/// Parses the first private key (PKCS#8, PKCS#1 RSA, or SEC1 EC) from PEM bytes.
+pub fn load_private_key_from_pem(pem_bytes: &[u8]) -> Result<PrivateKeyDer<'static>, TlsError> {
+    let mut reader = Cursor::new(pem_bytes);
+    rustls_pemfile::private_key(&mut reader)
+        .map_err(TlsError::Io)?
+        .ok_or(TlsError::NoPrivateKey)
+}
+
+/// Loads a `CertifiedKey` from PEM files using the given `CryptoProvider`.
+pub fn load_certified_key(
+    cert_path: &Path,
+    key_path: &Path,
+    provider: &CryptoProvider,
+) -> Result<Arc<CertifiedKey>, TlsError> {
+    let cert_bytes = std::fs::read(cert_path)?;
+    let key_bytes = std::fs::read(key_path)?;
+    load_certified_key_from_pem(&cert_bytes, &key_bytes, provider)
+}
+
+/// Builds a `CertifiedKey` from raw PEM byte slices.
+pub fn load_certified_key_from_pem(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    provider: &CryptoProvider,
+) -> Result<Arc<CertifiedKey>, TlsError> {
+    let certs = load_certs_from_pem(cert_pem)?;
+    let key = load_private_key_from_pem(key_pem)?;
+    let signing_key = provider
+        .key_provider
+        .load_private_key(key)
+        .map_err(TlsError::Rustls)?;
+    let certified = CertifiedKey::new(certs, signing_key);
+    certified
+        .keys_match()
+        .map_err(|_| TlsError::InvalidKeyPair)?;
+    Ok(Arc::new(certified))
+}
+
+/// Computes the lowercase hex SHA-256 fingerprint of a certificate's DER bytes.
+pub fn cert_sha256_hex(cert_der: &[u8]) -> String {
+    let digest = Sha256::digest(cert_der);
+    hex::encode(digest)
+}
+
+/// Normalizes a `cert_pin_sha256` string (strips whitespace and colons, parses 64 hex chars).
+pub fn normalize_cert_pin(pin: &str) -> Result<[u8; 32], TlsError> {
+    let cleaned: String = pin
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ':')
+        .collect();
+    if cleaned.len() != 64 {
+        return Err(TlsError::InvalidCertPin);
+    }
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(cleaned.as_bytes(), &mut out).map_err(|_| TlsError::InvalidCertPin)?;
+    Ok(out)
+}
+
+/// Constant-time SHA-256 leaf DER certificate pin verification.
+pub fn verify_cert_pin_ct(leaf_der: &[u8], expected_sha256: &[u8; 32]) -> Result<(), TlsError> {
+    let digest = Sha256::digest(leaf_der);
+    let actual: &[u8] = digest.as_slice();
+    if bool::from(actual.ct_eq(expected_sha256)) {
+        Ok(())
+    } else {
+        Err(TlsError::VerificationFailed)
+    }
+}
+
+/// Matches an exact domain or single-label wildcard pattern (`*.example.com`).
+/// Mirrors `trojan-go/tunnel/tls/server.go:isDomainNameMatched`.
+pub fn is_sni_matched(pattern: &str, domain: &str) -> bool {
+    let pat = pattern.to_ascii_lowercase();
+    let dom = domain.to_ascii_lowercase();
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        if let Some(prefix) = dom.strip_suffix(suffix)
+            && let Some(label) = prefix.strip_suffix('.')
+        {
+            return !label.is_empty() && !label.contains('.');
+        }
+        false
+    } else {
+        pat == dom
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileSnapshot {
+    cert_mtime: Option<SystemTime>,
+    cert_len: u64,
+    key_mtime: Option<SystemTime>,
+    key_len: u64,
+    cert_bytes: Vec<u8>,
+    key_bytes: Vec<u8>,
+}
+
+struct ResolverState {
+    key: Arc<CertifiedKey>,
+    snapshot: FileSnapshot,
+    generation: u64,
+}
+
+/// Thread-safe `ResolvesServerCert` implementation supporting atomic hot-reload
+/// from disk without interrupting established TLS connections.
+///
+/// If a reloaded file is temporarily invalid or half-written, the previous valid
+/// `CertifiedKey` stays active and an error is logged.
+pub struct HotReloadCertResolver {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    provider: Arc<CryptoProvider>,
+    verify_sni: bool,
+    expected_sni: Option<String>,
+    state: RwLock<ResolverState>,
+}
+
+impl std::fmt::Debug for HotReloadCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let generation = self
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation;
+        f.debug_struct("HotReloadCertResolver")
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .field("verify_sni", &self.verify_sni)
+            .field("generation", &generation)
+            .finish()
+    }
+}
+
+impl HotReloadCertResolver {
+    /// Loads the initial cert/key pair from disk and creates a hot-reloadable resolver.
+    pub fn from_files(
+        cert_path: PathBuf,
+        key_path: PathBuf,
+        provider: Arc<CryptoProvider>,
+        verify_sni: bool,
+        expected_sni: Option<String>,
+    ) -> Result<Self, TlsError> {
+        let cert_meta = std::fs::metadata(&cert_path)?;
+        let key_meta = std::fs::metadata(&key_path)?;
+        let cert_bytes = std::fs::read(&cert_path)?;
+        let key_bytes = std::fs::read(&key_path)?;
+        let key = load_certified_key_from_pem(&cert_bytes, &key_bytes, &provider)?;
+
+        let snapshot = FileSnapshot {
+            cert_mtime: cert_meta.modified().ok(),
+            cert_len: cert_meta.len(),
+            key_mtime: key_meta.modified().ok(),
+            key_len: key_meta.len(),
+            cert_bytes,
+            key_bytes,
+        };
+
+        Ok(Self {
+            cert_path,
+            key_path,
+            provider,
+            verify_sni,
+            expected_sni,
+            state: RwLock::new(ResolverState {
+                key,
+                snapshot,
+                generation: 1,
+            }),
+        })
+    }
+
+    /// Returns the reload generation counter (increments on every successful swap).
+    pub fn generation(&self) -> u64 {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    /// Returns the SHA-256 hex fingerprint of the currently active leaf certificate.
+    pub fn active_leaf_sha256(&self) -> Option<String> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state
+            .key
+            .cert
+            .first()
+            .map(|c| cert_sha256_hex(c.as_ref()))
+    }
+
+    /// Checks disk files for modifications and atomically swaps the certificate if changed.
+    ///
+    /// Returns `Ok(true)` if a new key pair was installed, `Ok(false)` if unchanged.
+    /// On read/parse error, preserves the currently active certificate.
+    pub fn reload_if_changed(&self) -> Result<bool, TlsError> {
+        let cert_meta = std::fs::metadata(&self.cert_path)?;
+        let key_meta = std::fs::metadata(&self.key_path)?;
+        let cert_mtime = cert_meta.modified().ok();
+        let key_mtime = key_meta.modified().ok();
+        let cert_len = cert_meta.len();
+        let key_len = key_meta.len();
+
+        {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if state.snapshot.cert_mtime == cert_mtime
+                && state.snapshot.cert_len == cert_len
+                && state.snapshot.key_mtime == key_mtime
+                && state.snapshot.key_len == key_len
+            {
+                return Ok(false);
+            }
+        }
+
+        let cert_bytes = std::fs::read(&self.cert_path)?;
+        let key_bytes = std::fs::read(&self.key_path)?;
+
+        {
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if state.snapshot.cert_bytes == cert_bytes && state.snapshot.key_bytes == key_bytes {
+                // Only metadata (e.g., mtime from touch) changed; advance snapshot without reload.
+                state.snapshot.cert_mtime = cert_mtime;
+                state.snapshot.key_mtime = key_mtime;
+                state.snapshot.cert_len = cert_len;
+                state.snapshot.key_len = key_len;
+                return Ok(false);
+            }
+        }
+
+        let new_key = load_certified_key_from_pem(&cert_bytes, &key_bytes, &self.provider)?;
+        let new_leaf_fp = new_key
+            .cert
+            .first()
+            .map(|c| cert_sha256_hex(c.as_ref()))
+            .unwrap_or_default();
+
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.key = new_key;
+        state.generation = state.generation.saturating_add(1);
+        state.snapshot = FileSnapshot {
+            cert_mtime,
+            cert_len,
+            key_mtime,
+            key_len,
+            cert_bytes,
+            key_bytes,
+        };
+        tracing::info!(
+            generation = state.generation,
+            leaf_sha256 = %new_leaf_fp,
+            "TLS certificate hot-reloaded"
+        );
+        Ok(true)
+    }
+
+    /// Spawns a background tokio task that periodically checks for cert/key updates
+    /// until `shutdown` signals `true` or drops.
+    pub fn spawn_reloader(
+        self: &Arc<Self>,
+        interval: Duration,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let resolver = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            // Skip immediate first tick since we just loaded from disk.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let r = Arc::clone(&resolver);
+                        let res = tokio::task::spawn_blocking(move || r.reload_if_changed()).await;
+                        match res {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => {
+                                tracing::warn!(error = %err, "TLS cert hot-reload failed; keeping previous certificate");
+                            }
+                            Err(join_err) => {
+                                tracing::warn!(error = %join_err, "TLS cert hot-reload task error");
+                            }
+                        }
+                    }
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+impl ResolvesServerCert for HotReloadCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if self.verify_sni
+            && let Some(expected) = &self.expected_sni
+        {
+            match client_hello.server_name() {
+                Some(name) if is_sni_matched(expected, name) => {}
+                other => {
+                    tracing::debug!(server_name = ?other, expected = %expected, "TLS SNI mismatch");
+                    return None;
+                }
+            }
+        }
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        Some(Arc::clone(&state.key))
+    }
+}

@@ -1,0 +1,758 @@
+use std::collections::HashMap;
+use std::fs;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+
+use serde::{Deserialize, Deserializer};
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+/// Wrapper for secret configuration strings that zeroizes memory on drop and
+/// always redacts itself in `Debug` output.
+#[derive(Clone, Default)]
+pub struct SecretField(Zeroizing<String>);
+
+impl SecretField {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(Zeroizing::new(s.into()))
+    }
+
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for SecretField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self(Zeroizing::new(s)))
+    }
+}
+
+impl From<String> for SecretField {
+    fn from(s: String) -> Self {
+        Self(Zeroizing::new(s))
+    }
+}
+
+impl From<&str> for SecretField {
+    fn from(s: &str) -> Self {
+        Self(Zeroizing::new(s.to_owned()))
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to read config file {path}: {source}")]
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("failed to parse YAML config: {0}")]
+    Yaml(#[from] serde_yaml::Error),
+    #[error("failed to parse JSON config: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunType {
+    #[default]
+    Server,
+    Client,
+    Cascade,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    #[serde(alias = "run-type")]
+    pub run_type: RunType,
+
+    #[serde(alias = "local-addr")]
+    pub local_addr: String,
+
+    #[serde(alias = "local-port")]
+    pub local_port: u16,
+
+    #[serde(alias = "remote-addr")]
+    pub remote_addr: String,
+
+    #[serde(alias = "remote-port")]
+    pub remote_port: u16,
+
+    /// Trojan passwords (zeroized on drop, redacted in Debug).
+    pub password: Vec<SecretField>,
+
+    /// Optional log level (0..=5 or string like "info", "debug").
+    #[serde(alias = "log-level")]
+    pub log_level: Option<LogLevel>,
+
+    /// Global max concurrent TLS/WS handshakes on server.
+    #[serde(alias = "max-handshake-concurrency", alias = "max_handshake_concurrency")]
+    pub max_handshake_concurrency: usize,
+
+    /// Hard timeout (seconds) for TLS/WS/Trojan handshake.
+    #[serde(alias = "handshake-timeout-secs", alias = "handshake_timeout_secs")]
+    pub handshake_timeout_secs: u64,
+
+    pub ssl: SslConfig,
+    pub websocket: WebsocketConfig,
+    pub reverse: ReverseConfig,
+    pub shaping: ShapingConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            run_type: RunType::Server,
+            local_addr: "0.0.0.0".to_string(),
+            local_port: 443,
+            remote_addr: String::new(),
+            remote_port: 0,
+            password: Vec::new(),
+            log_level: None,
+            max_handshake_concurrency: 256,
+            handshake_timeout_secs: 30,
+            ssl: SslConfig::default(),
+            websocket: WebsocketConfig::default(),
+            reverse: ReverseConfig::default(),
+            shaping: ShapingConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum LogLevel {
+    Num(u8),
+    Str(String),
+}
+
+impl LogLevel {
+    pub fn to_filter_str(&self) -> &str {
+        match self {
+            LogLevel::Num(0) => "trace",
+            LogLevel::Num(1) => "info",
+            LogLevel::Num(2) => "warn",
+            LogLevel::Num(3) => "error",
+            LogLevel::Num(4) => "error",
+            LogLevel::Num(_) => "off",
+            LogLevel::Str(s) => s.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SslConfig {
+    pub cert: String,
+    pub key: String,
+    #[serde(alias = "key-password")]
+    pub key_password: SecretField,
+    pub sni: String,
+    pub alpn: Vec<String>,
+    #[serde(alias = "fallback-addr")]
+    pub fallback_addr: String,
+    #[serde(alias = "fallback-port")]
+    pub fallback_port: u16,
+    #[serde(alias = "plain-http-response")]
+    pub plain_http_response: String,
+    pub verify: bool,
+    #[serde(alias = "verify-hostname")]
+    pub verify_hostname: bool,
+    #[serde(alias = "cert-pin-sha256")]
+    pub cert_pin_sha256: String,
+    #[serde(alias = "cert-check-rate")]
+    pub cert_check_rate: u64,
+    #[serde(alias = "min-tls-version")]
+    pub min_tls_version: String,
+}
+
+impl Default for SslConfig {
+    fn default() -> Self {
+        Self {
+            cert: String::new(),
+            key: String::new(),
+            key_password: SecretField::default(),
+            sni: String::new(),
+            alpn: vec!["http/1.1".to_string()],
+            fallback_addr: String::new(),
+            fallback_port: 0,
+            plain_http_response: String::new(),
+            verify: true,
+            verify_hostname: true,
+            cert_pin_sha256: String::new(),
+            cert_check_rate: 60,
+            min_tls_version: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WebsocketConfig {
+    pub enabled: bool,
+    pub path: String,
+    pub host: String,
+    /// When true:
+    /// - In `client` or `cascade` mode: use plain HTTP Upgrade (no TLS).
+    /// - In `server` mode: if `plain_port` / `plain_addr` is not set, treat the
+    ///   primary listener as plain WS; if `plain_port > 0`, spawn an extra
+    ///   plain WS listener sharing the same `PortRegistry`.
+    pub plain: bool,
+    /// Optional dedicated plain-WS bind addr for server mode (defaults to `local_addr`).
+    #[serde(alias = "plain-addr")]
+    pub plain_addr: String,
+    /// Optional dedicated plain-WS port for server mode (0 = disabled unless `plain == true`).
+    #[serde(alias = "plain-port")]
+    pub plain_port: u16,
+    /// Allow unmasked client frames (for testing only; RFC 6455 requires masking).
+    #[serde(alias = "allow-unmasked-client")]
+    pub allow_unmasked_client: bool,
+}
+
+impl Default for WebsocketConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: "/".to_string(),
+            host: String::new(),
+            plain: false,
+            plain_addr: String::new(),
+            plain_port: 0,
+            allow_unmasked_client: false,
+        }
+    }
+}
+
+impl WebsocketConfig {
+    pub fn normalized_path(&self) -> &str {
+        if self.path.is_empty() {
+            "/"
+        } else {
+            self.path.as_str()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ReverseConfig {
+    pub enabled: bool,
+    #[serde(alias = "default-bind-host")]
+    pub default_bind_host: String,
+    #[serde(alias = "idle-timeout")]
+    pub idle_timeout: u64,
+    #[serde(alias = "stream-buffer")]
+    pub stream_buffer: usize,
+    /// -1 disables stream-level idle cutoff; 0 follows `idle_timeout`.
+    #[serde(alias = "stream-idle-timeout")]
+    pub stream_idle_timeout: i64,
+    /// Max concurrent visitor connections per bound reverse listener port.
+    #[serde(alias = "max-conns-per-port", alias = "max_conns_per_port")]
+    pub max_conns_per_port: usize,
+    /// Allow same `user_hash` to preempt an older session holding a port.
+    /// Defaults to false; guarded by per-user rate limit & cross-IP alert.
+    #[serde(alias = "same-user-preempt")]
+    pub same_user_preempt: bool,
+    /// Minimum interval (seconds) between cross-IP preempt warning logs / rate limit.
+    #[serde(alias = "preempt-min-interval-secs")]
+    pub preempt_min_interval_secs: u64,
+    /// Supports both YAML/JSON list (`[]UserConfig` from trojan-go) and map
+    /// (`{name: UserConfig}`).
+    #[serde(deserialize_with = "deserialize_reverse_users")]
+    pub users: Vec<ReverseUserConfig>,
+    /// Client-side forward entries.
+    pub forwards: Vec<ForwardConfig>,
+    /// Client-side opt-in for `Cmd=0x05` (`ReverseV2` / `smux v2`).
+    #[serde(alias = "use-v2", alias = "use_v2")]
+    pub use_v2: bool,
+    /// Optional shaping overrides inside `reverse:` (trojan-go YAML compat).
+    #[serde(alias = "frame-min")]
+    pub frame_min: usize,
+    #[serde(alias = "frame-max")]
+    pub frame_max: usize,
+    #[serde(alias = "keepalive-jitter")]
+    pub keepalive_jitter: f64,
+}
+
+impl Default for ReverseConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            default_bind_host: "127.0.0.1".to_string(),
+            idle_timeout: 60,
+            stream_buffer: 262_144,
+            stream_idle_timeout: 0,
+            max_conns_per_port: 128,
+            same_user_preempt: false,
+            preempt_min_interval_secs: 60,
+            users: Vec::new(),
+            forwards: Vec::new(),
+            use_v2: false,
+            frame_min: 0,
+            frame_max: 0,
+            keepalive_jitter: 0.0,
+        }
+    }
+}
+
+impl ReverseConfig {
+    /// Effective stream idle timeout in seconds (`None` means disabled).
+    pub fn effective_stream_idle_secs(&self) -> Option<u64> {
+        if self.stream_idle_timeout < 0 {
+            None
+        } else if self.stream_idle_timeout > 0 {
+            Some(self.stream_idle_timeout as u64)
+        } else if self.idle_timeout > 0 {
+            Some(self.idle_timeout)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ReverseUserConfig {
+    /// Optional label when parsed from a map.
+    pub name: Option<String>,
+    pub password: SecretField,
+    #[serde(alias = "allow-ports")]
+    pub allow_ports: Vec<String>,
+    #[serde(alias = "bind-host")]
+    pub bind_host: String,
+    #[serde(alias = "max-listeners")]
+    pub max_listeners: usize,
+    #[serde(alias = "same-user-preempt")]
+    pub same_user_preempt: Option<bool>,
+}
+
+impl Default for ReverseUserConfig {
+    fn default() -> Self {
+        Self {
+            name: None,
+            password: SecretField::default(),
+            allow_ports: Vec::new(),
+            bind_host: String::new(),
+            max_listeners: 1,
+            same_user_preempt: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ForwardConfig {
+    #[serde(alias = "remote-port")]
+    pub remote_port: u16,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ShapingConfig {
+    #[serde(alias = "frame-min")]
+    pub frame_min: usize,
+    #[serde(alias = "frame-max")]
+    pub frame_max: usize,
+    #[serde(alias = "keepalive-jitter")]
+    pub keepalive_jitter: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReverseUsersRepr {
+    List(Vec<ReverseUserConfig>),
+    Map(HashMap<String, ReverseUserConfig>),
+}
+
+fn deserialize_reverse_users<'de, D>(deserializer: D) -> Result<Vec<ReverseUserConfig>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<ReverseUsersRepr>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(Vec::new()),
+        Some(ReverseUsersRepr::List(v)) => Ok(v),
+        Some(ReverseUsersRepr::Map(m)) => {
+            let mut out = Vec::with_capacity(m.len());
+            for (name, mut u) in m {
+                if u.name.is_none() {
+                    u.name = Some(name);
+                }
+                out.push(u);
+            }
+            out.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(out)
+        }
+    }
+}
+
+impl AppConfig {
+    /// Load config from a file (detects JSON vs YAML by extension or leading `{`).
+    pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
+        let content = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let cfg = if ext.as_deref() == Some("json") || content.trim_start().starts_with('{') {
+            Self::from_json_str(&content)?
+        } else {
+            Self::from_yaml_str(&content)?
+        };
+        Ok(cfg)
+    }
+
+    pub fn from_yaml_str(s: &str) -> Result<Self, ConfigError> {
+        let mut cfg: AppConfig = serde_yaml::from_str(s)?;
+        cfg.normalize();
+        Ok(cfg)
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, ConfigError> {
+        let mut cfg: AppConfig = serde_json::from_str(s)?;
+        cfg.normalize();
+        Ok(cfg)
+    }
+
+    fn normalize(&mut self) {
+        // Merge trojan-go `reverse.frame-*` into top-level `shaping` if top-level is unset.
+        if self.shaping.frame_min == 0 && self.reverse.frame_min > 0 {
+            self.shaping.frame_min = self.reverse.frame_min;
+        }
+        if self.shaping.frame_max == 0 && self.reverse.frame_max > 0 {
+            self.shaping.frame_max = self.reverse.frame_max;
+        }
+        if self.shaping.keepalive_jitter == 0.0 && self.reverse.keepalive_jitter > 0.0 {
+            self.shaping.keepalive_jitter = self.reverse.keepalive_jitter;
+        }
+        if self.reverse.default_bind_host.is_empty() {
+            self.reverse.default_bind_host = "127.0.0.1".to_string();
+        }
+        if self.reverse.max_conns_per_port == 0 {
+            self.reverse.max_conns_per_port = 128;
+        }
+        if self.max_handshake_concurrency == 0 {
+            self.max_handshake_concurrency = 256;
+        }
+        if self.handshake_timeout_secs == 0 {
+            self.handshake_timeout_secs = 30;
+        }
+    }
+
+    /// Validate critical configuration constraints before startup.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.shaping.frame_min > 0 && self.shaping.frame_max < self.shaping.frame_min {
+            return Err(ConfigError::Invalid(
+                "shaping.frame_max must be >= shaping.frame_min".to_string(),
+            ));
+        }
+        if !(0.0..1.0).contains(&self.shaping.keepalive_jitter) {
+            return Err(ConfigError::Invalid(
+                "shaping.keepalive_jitter must be in [0.0, 1.0)".to_string(),
+            ));
+        }
+
+        match self.run_type {
+            RunType::Server | RunType::Cascade => {
+                if self.local_port == 0 {
+                    return Err(ConfigError::Invalid("local_port must be 1..=65535".to_string()));
+                }
+                let primary_is_plain_ws = self.websocket.plain && self.websocket.plain_port == 0;
+                if !primary_is_plain_ws && (self.ssl.cert.is_empty() || self.ssl.key.is_empty()) {
+                    return Err(ConfigError::Invalid(
+                        "ssl.cert and ssl.key are required unless websocket.plain is enabled"
+                            .to_string(),
+                    ));
+                }
+                if self.password.is_empty() && self.reverse.users.is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "at least one password or reverse user is required".to_string(),
+                    ));
+                }
+                if self.run_type == RunType::Cascade && self.reverse.users.is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "cascade mode requires at least one entry in reverse.users".to_string(),
+                    ));
+                }
+                for u in &self.reverse.users {
+                    if u.password.is_empty() {
+                        return Err(ConfigError::Invalid(
+                            "reverse user password must not be empty".to_string(),
+                        ));
+                    }
+                    let _ = parse_port_ranges(&u.allow_ports)?;
+                }
+            }
+            RunType::Client => {
+                if self.remote_addr.is_empty() || self.remote_port == 0 {
+                    return Err(ConfigError::Invalid(
+                        "remote_addr and remote_port are required in client mode".to_string(),
+                    ));
+                }
+                if self.password.is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "password is required in client mode".to_string(),
+                    ));
+                }
+                if self.websocket.enabled && self.websocket.plain {
+                    return Err(ConfigError::Invalid(
+                        "websocket.enabled (wss) and websocket.plain are mutually exclusive"
+                            .to_string(),
+                    ));
+                }
+                if self.websocket.plain && !self.websocket.normalized_path().starts_with('/') {
+                    return Err(ConfigError::Invalid(
+                        "websocket.path must start with '/'".to_string(),
+                    ));
+                }
+                if self.reverse.enabled && self.reverse.forwards.is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "reverse.enabled in client mode requires at least one entry in reverse.forwards"
+                            .to_string(),
+                    ));
+                }
+                for f in &self.reverse.forwards {
+                    if f.remote_port == 0 {
+                        return Err(ConfigError::Invalid(
+                            "reverse forward remote_port must be 1..=65535".to_string(),
+                        ));
+                    }
+                    if f.target.is_empty() {
+                        return Err(ConfigError::Invalid(
+                            "reverse forward target must not be empty".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn listen_addr(&self) -> Result<SocketAddr, ConfigError> {
+        let host = if self.local_addr.is_empty() {
+            "0.0.0.0"
+        } else {
+            self.local_addr.as_str()
+        };
+        let ip: IpAddr = host
+            .parse()
+            .map_err(|_| ConfigError::Invalid(format!("invalid local_addr IP: {host}")))?;
+        Ok(SocketAddr::new(ip, self.local_port))
+    }
+
+    pub fn plain_ws_listen_addr(&self) -> Result<Option<SocketAddr>, ConfigError> {
+        if self.websocket.plain_port == 0 {
+            return Ok(None);
+        }
+        let host = if self.websocket.plain_addr.is_empty() {
+            if self.local_addr.is_empty() {
+                "0.0.0.0"
+            } else {
+                self.local_addr.as_str()
+            }
+        } else {
+            self.websocket.plain_addr.as_str()
+        };
+        let ip: IpAddr = host
+            .parse()
+            .map_err(|_| ConfigError::Invalid(format!("invalid websocket.plain_addr: {host}")))?;
+        Ok(Some(SocketAddr::new(ip, self.websocket.plain_port)))
+    }
+
+    /// Fallback TCP target address if configured (`remote_addr` takes precedence only when
+    /// `ssl.fallback_addr` is unset, matching trojan-go server semantics).
+    pub fn fallback_target(&self) -> Option<String> {
+        let host = if !self.ssl.fallback_addr.is_empty() {
+            self.ssl.fallback_addr.as_str()
+        } else if !self.remote_addr.is_empty() {
+            self.remote_addr.as_str()
+        } else {
+            return None;
+        };
+        let port = if self.ssl.fallback_port > 0 {
+            self.ssl.fallback_port
+        } else if self.remote_port > 0 {
+            self.remote_port
+        } else {
+            return None;
+        };
+        if host.contains(':') && !host.starts_with('[') {
+            Some(format!("[{host}]:{port}"))
+        } else {
+            Some(format!("{host}:{port}"))
+        }
+    }
+
+    /// Effective plain HTTP response bytes (loaded from `ssl.plain_http_response` file if set).
+    pub fn load_plain_http_response(&self) -> Result<Vec<u8>, ConfigError> {
+        if self.ssl.plain_http_response.is_empty() {
+            return Ok(Vec::new());
+        }
+        fs::read(&self.ssl.plain_http_response).map_err(|source| ConfigError::Io {
+            path: self.ssl.plain_http_response.clone(),
+            source,
+        })
+    }
+
+    /// All authorized Trojan passwords (deduplicated union of `password` and `reverse.users`).
+    pub fn all_passwords(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        for p in &self.password {
+            if !p.is_empty() && !out.contains(&p.expose()) {
+                out.push(p.expose());
+            }
+        }
+        for u in &self.reverse.users {
+            if !u.password.is_empty() && !out.contains(&u.password.expose()) {
+                out.push(u.password.expose());
+            }
+        }
+        out
+    }
+
+    pub fn effective_sni(&self) -> &str {
+        if !self.ssl.sni.is_empty() {
+            self.ssl.sni.as_str()
+        } else {
+            self.remote_addr.as_str()
+        }
+    }
+}
+
+/// Parse allow-ports entries (`"27061-27099"` or `"27061"`).
+pub fn parse_port_ranges(entries: &[String]) -> Result<Vec<(u16, u16)>, ConfigError> {
+    let mut ranges = Vec::with_capacity(entries.len());
+    for raw in entries {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (min_p, max_p) = if let Some((a, b)) = entry.split_once('-') {
+            let min_p = parse_port(a)?;
+            let max_p = parse_port(b)?;
+            if min_p > max_p {
+                return Err(ConfigError::Invalid(format!(
+                    "invalid reverse allow-ports range {entry}"
+                )));
+            }
+            (min_p, max_p)
+        } else {
+            let p = parse_port(entry)?;
+            (p, p)
+        };
+        ranges.push((min_p, max_p));
+    }
+    Ok(ranges)
+}
+
+fn parse_port(s: &str) -> Result<u16, ConfigError> {
+    let p: u16 = s
+        .trim()
+        .parse()
+        .map_err(|_| ConfigError::Invalid(format!("invalid port: {s}")))?;
+    if p == 0 {
+        return Err(ConfigError::Invalid(format!("port out of range: {s}")));
+    }
+    Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_trojan_go_yaml_kebab() {
+        let yaml = r#"
+run-type: server
+local-addr: 0.0.0.0
+local-port: 27100
+remote-addr: 127.0.0.1
+remote-port: 80
+password:
+  - secret1
+reverse:
+  enabled: true
+  default-bind-host: 127.0.0.1
+  idle-timeout: 60
+  stream-buffer: 262144
+  frame-min: 4096
+  frame-max: 16384
+  keepalive-jitter: 0.2
+  users:
+    - password: u1
+      allow-ports: ['27061-27099']
+      max-listeners: 2
+ssl:
+  cert: /etc/ssl/fullchain.pem
+  key: /etc/ssl/privkey.pem
+  sni: frp.toimc.com
+  fallback-addr: 127.0.0.1
+  fallback-port: 8080
+  cert-check-rate: 30
+websocket:
+  enabled: true
+  path: /ws
+  host: frp.toimc.com
+"#;
+        let cfg = AppConfig::from_yaml_str(yaml).unwrap_or_else(|e| panic!("parse failed: {e}"));
+        assert_eq!(cfg.run_type, RunType::Server);
+        assert_eq!(cfg.local_port, 27100);
+        assert_eq!(cfg.shaping.frame_min, 4096);
+        assert_eq!(cfg.shaping.frame_max, 16384);
+        assert_eq!(cfg.reverse.users.len(), 1);
+        assert_eq!(cfg.fallback_target().as_deref(), Some("127.0.0.1:8080"));
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn parse_users_map_snake_case_json() {
+        let json = r#"{
+            "run_type": "server",
+            "local_addr": "127.0.0.1",
+            "local_port": 27100,
+            "ssl": {"cert": "c.pem", "key": "k.pem"},
+            "reverse": {
+                "enabled": true,
+                "same_user_preempt": true,
+                "users": {
+                    "spark": {"password": "pw1", "allow_ports": ["27061"], "max_listeners": 1},
+                    "gn": {"password": "pw2", "allow_ports": ["27062-27065"], "max_listeners": 2}
+                }
+            },
+            "shaping": {"frame_min": 4096, "frame_max": 32768, "keepalive_jitter": 0.2}
+        }"#;
+        let cfg = AppConfig::from_json_str(json).unwrap_or_else(|e| panic!("parse failed: {e}"));
+        assert_eq!(cfg.reverse.users.len(), 2);
+        assert!(cfg.reverse.same_user_preempt);
+        assert_eq!(cfg.all_passwords().len(), 2);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn reject_invalid_port_range() {
+        let entries = vec!["27099-27061".to_string()];
+        assert!(parse_port_ranges(&entries).is_err());
+    }
+}

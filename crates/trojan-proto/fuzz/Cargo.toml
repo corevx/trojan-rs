@@ -1,0 +1,33 @@
+[package]
+name = "trojan-proto-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+trojan-proto = { path = ".." }
+
+[[bin]]
+name = "fuzz_trojan_header"
+path = "fuzz_targets/fuzz_trojan_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_udp_packet"
+path = "fuzz_targets/fuzz_udp_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_reverse_frame"
+path = "fuzz_targets/fuzz_reverse_frame.rs"
+test = false
+doc = false
+bench = false

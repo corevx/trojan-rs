@@ -1,0 +1,165 @@
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+
+use crate::auth::UserHash;
+
+#[derive(Default)]
+struct UserQuotaState {
+    /// Custom per-user limit (`None` uses tracker default).
+    limit: Option<usize>,
+    /// Active connection count per distinct IP. Invariant: every entry is `>= 1`.
+    active_ips: HashMap<IpAddr, usize>,
+}
+
+#[derive(Default)]
+struct QuotaInner {
+    default_limit: usize,
+    users: HashMap<UserHash, UserQuotaState>,
+}
+
+/// Concurrent per-user distinct-IP quota tracker.
+///
+/// Unlike Go `trojan-go`'s `AddIP` bug (which stored an initial refcount of `0`),
+/// a newly admitted IP is **always** inserted with refcount `1`, and is only
+/// removed once its last active connection drops (`count == 0`).
+#[derive(Clone)]
+pub struct IpQuotaTracker {
+    inner: Arc<Mutex<QuotaInner>>,
+}
+
+impl std::fmt::Debug for IpQuotaTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("IpQuotaTracker")
+            .field("default_limit", &inner.default_limit)
+            .field("tracked_users", &inner.users.len())
+            .finish()
+    }
+}
+
+impl IpQuotaTracker {
+    /// Creates a new tracker. `default_limit == 0` means unlimited distinct IPs.
+    pub fn new(default_limit: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(QuotaInner {
+                default_limit,
+                users: HashMap::new(),
+            })),
+        }
+    }
+
+    /// Overrides the distinct-IP limit for a specific user (`0` = unlimited).
+    pub fn set_user_limit(&self, user: &UserHash, limit: usize) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = inner.users.entry(user.clone()).or_default();
+        state.limit = Some(limit);
+    }
+
+    /// Attempts to acquire an IP quota slot and returns a RAII guard that releases
+    /// the slot deterministically on drop.
+    pub fn try_acquire(&self, user: &UserHash, ip: IpAddr) -> Option<IpQuotaGuard> {
+        if self.add_ip(user, ip) {
+            Some(IpQuotaGuard {
+                tracker: self.clone(),
+                user: user.clone(),
+                ip,
+                released: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Manually registers one active connection from `ip` for `user`.
+    /// Returns `false` if admitting this IP would exceed the distinct-IP limit.
+    pub fn add_ip(&self, user: &UserHash, ip: IpAddr) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let default_limit = inner.default_limit;
+        let state = inner.users.entry(user.clone()).or_default();
+        let limit = state.limit.unwrap_or(default_limit);
+
+        if let Some(count) = state.active_ips.get_mut(&ip) {
+            *count = count.saturating_add(1);
+            return true;
+        }
+        if limit > 0 && state.active_ips.len() >= limit {
+            return false;
+        }
+        // CRITICAL: Initialize refcount to 1 (never 0!).
+        state.active_ips.insert(ip, 1);
+        true
+    }
+
+    /// Manually releases one active connection from `ip` for `user`.
+    /// Returns `true` if an entry existed and was decremented/removed.
+    pub fn del_ip(&self, user: &UserHash, ip: IpAddr) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = inner.users.get_mut(user) else {
+            return false;
+        };
+        let remove_ip = match state.active_ips.get_mut(&ip) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => true,
+            None => return false,
+        };
+        if remove_ip {
+            state.active_ips.remove(&ip);
+        }
+        if state.active_ips.is_empty() && state.limit.is_none() {
+            inner.users.remove(user);
+        }
+        true
+    }
+
+    /// Returns the number of distinct active IPs currently held by `user`.
+    pub fn active_ip_count(&self, user: &UserHash) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .users
+            .get(user)
+            .map_or(0, |state| state.active_ips.len())
+    }
+
+    /// Returns the active connection refcount for `(user, ip)`.
+    pub fn ip_refcount(&self, user: &UserHash, ip: IpAddr) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .users
+            .get(user)
+            .and_then(|state| state.active_ips.get(&ip).copied())
+            .unwrap_or(0)
+    }
+}
+
+/// RAII lease representing one active connection occupying a user's IP quota slot.
+pub struct IpQuotaGuard {
+    tracker: IpQuotaTracker,
+    user: UserHash,
+    ip: IpAddr,
+    released: bool,
+}
+
+impl IpQuotaGuard {
+    /// Returns the IP address held by this guard.
+    pub fn ip(&self) -> IpAddr {
+        self.ip
+    }
+
+    /// Explicitly releases the quota slot early (idempotent).
+    pub fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            let _ = self.tracker.del_ip(&self.user, self.ip);
+        }
+    }
+}
+
+impl Drop for IpQuotaGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}

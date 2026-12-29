@@ -1,0 +1,460 @@
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use std::collections::HashSet;
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use smux_shaped::{
+    CMD_FIN, CMD_NOP, CMD_PSH, CMD_SYN, CMD_UPD, Config, HEADER_SIZE, Role, Session, ShapingConfig,
+    Version,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, duplex};
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+fn no_keepalive_cfg(version: Version) -> Config {
+    Config {
+        version,
+        keepalive_disabled: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn config_validation_matches_go_rules() {
+    let mut c = no_keepalive_cfg(Version::V1);
+    assert!(c.validate().is_ok());
+
+    c.shaping.frame_min = 1024;
+    assert!(c.validate().is_err()); // min without max
+
+    c.shaping.frame_max = 512;
+    assert!(c.validate().is_err()); // min > max
+
+    c.shaping.frame_max = 40_000;
+    assert!(c.validate().is_err()); // max > max_frame_size (32768)
+
+    c.shaping.frame_max = 16_384;
+    assert!(c.validate().is_ok());
+
+    c.shaping.keepalive_jitter = -0.1;
+    assert!(c.validate().is_err());
+    c.shaping.keepalive_jitter = 1.0;
+    assert!(c.validate().is_err());
+    c.shaping.keepalive_jitter = 0.2;
+    assert!(c.validate().is_ok());
+}
+
+#[test]
+fn role_sid_parity_rules() {
+    assert!(Role::Client.is_valid_local_sid(1));
+    assert!(Role::Client.is_valid_local_sid(3));
+    assert!(!Role::Client.is_valid_local_sid(0));
+    assert!(!Role::Client.is_valid_local_sid(2));
+
+    assert!(Role::Server.is_valid_local_sid(2));
+    assert!(Role::Server.is_valid_local_sid(4));
+    assert!(!Role::Server.is_valid_local_sid(0));
+    assert!(!Role::Server.is_valid_local_sid(1));
+
+    assert!(Role::Client.is_valid_remote_sid(2));
+    assert!(!Role::Client.is_valid_remote_sid(1));
+    assert!(Role::Server.is_valid_remote_sid(1));
+    assert!(!Role::Server.is_valid_remote_sid(2));
+}
+
+#[tokio::test]
+async fn v1_and_v2_concurrent_multistream_roundtrip() -> TestResult {
+    for version in [Version::V1, Version::V2] {
+        let (c_io, s_io) = duplex(64 * 1024);
+        let cli = Arc::new(Session::client(c_io, no_keepalive_cfg(version))?);
+        let srv = Arc::new(Session::server(s_io, no_keepalive_cfg(version))?);
+
+        const STREAMS: usize = 8;
+        const SIZE: usize = 300 * 1024; // > 256 KiB window to exercise v2 cmdUPD!
+
+        let srv_task = tokio::spawn({
+            let srv = Arc::clone(&srv);
+            async move {
+                let mut tasks = Vec::new();
+                for _ in 0..STREAMS {
+                    let mut st = srv.accept_stream().await?;
+                    assert_eq!(st.id() & 1, 1); // peer is Client -> odd sid
+                    tasks.push(tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        st.read_to_end(&mut buf).await?;
+                        st.write_all(&buf).await?;
+                        st.shutdown().await?;
+                        Ok::<(u32, usize), Box<dyn std::error::Error + Send + Sync>>((
+                            st.id(),
+                            buf.len(),
+                        ))
+                    }));
+                }
+                for t in tasks {
+                    let (_sid, len) = t.await??;
+                    assert_eq!(len, SIZE);
+                }
+                Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+            }
+        });
+
+        let mut cli_tasks = Vec::new();
+        for i in 0..STREAMS {
+            let cli = Arc::clone(&cli);
+            cli_tasks.push(tokio::spawn(async move {
+                let st = cli.open_stream().await?;
+                let sid = st.id();
+                assert_eq!(sid & 1, 1);
+                let payload: Vec<u8> = (0..SIZE).map(|k| ((k + i * 31) & 0xFF) as u8).collect();
+                let (mut r, mut w) = tokio::io::split(st);
+                let write_data = payload.clone();
+                let wt = tokio::spawn(async move {
+                    w.write_all(&write_data).await?;
+                    w.shutdown().await?;
+                    Ok::<(), io::Error>(())
+                });
+                let mut echoed = Vec::with_capacity(SIZE);
+                r.read_to_end(&mut echoed).await?;
+                wt.await??;
+                if echoed != payload {
+                    let first_diff = echoed
+                        .iter()
+                        .zip(payload.iter())
+                        .position(|(a, b)| a != b);
+                    return Err(format!(
+                        "ver={version:?} i={i} sid={sid}: got len={} want len={} first_diff={first_diff:?} got_head={:?} want_head={:?}",
+                        echoed.len(),
+                        payload.len(),
+                        echoed.get(..8),
+                        payload.get(..8)
+                    )
+                    .into());
+                }
+                Ok::<u32, Box<dyn std::error::Error + Send + Sync>>(sid)
+            }));
+        }
+
+        let mut sids = HashSet::new();
+        for t in cli_tasks {
+            let sid = t.await??;
+            assert!(sids.insert(sid));
+        }
+        srv_task.await??;
+        cli.close().await;
+        srv.close().await;
+        assert!(cli.is_closed());
+        assert!(srv.is_closed());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reverse_role_server_opens_even_sids() -> TestResult {
+    let (agent_io, server_io) = duplex(16 * 1024);
+    let agent = Session::server(agent_io, no_keepalive_cfg(Version::V1))?;
+    let server = Session::client(server_io, no_keepalive_cfg(Version::V1))?;
+
+    let s1 = agent.open_stream().await?;
+    let s2 = agent.open_stream().await?;
+    assert_eq!(s1.id(), 2);
+    assert_eq!(s2.id(), 4);
+
+    let r1 = server.accept_stream().await?;
+    let r2 = server.accept_stream().await?;
+    assert_eq!(r1.id(), 2);
+    assert_eq!(r2.id(), 4);
+
+    agent.close().await;
+    server.close().await;
+    Ok(())
+}
+
+/// Captures raw wire writes so we can assert:
+/// 1. Every single smux frame begins with a single coalesced `[8B hdr | payload]`
+///    `poll_write` call (never a lone 8B header followed by payload).
+/// 2. `frameshape` produces diverse `cmdPSH` frame sizes within `[frame_min, frame_max]`.
+struct WireTap<S> {
+    inner: S,
+    write_sizes: Arc<Mutex<Vec<(u8, u16, usize)>>>,
+    remaining_in_frame: usize,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for WireTap<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for WireTap<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let is_frame_start = self.remaining_in_frame == 0;
+        if is_frame_start && let Some(hdr) = buf.get(..HEADER_SIZE) {
+            let cmd = hdr.get(1).copied().unwrap_or(255);
+            let len_bytes = [
+                hdr.get(2).copied().unwrap_or(0),
+                hdr.get(3).copied().unwrap_or(0),
+            ];
+            let frame_len = u16::from_le_bytes(len_bytes);
+            if let Ok(mut g) = self.write_sizes.lock() {
+                g.push((cmd, frame_len, buf.len()));
+            }
+            self.remaining_in_frame = HEADER_SIZE + usize::from(frame_len);
+        }
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll {
+            self.remaining_in_frame = self.remaining_in_frame.saturating_sub(*n);
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn frameshape_distribution_and_coalesced_single_write() -> TestResult {
+    let (c_io, s_io) = duplex(128 * 1024);
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let tap = WireTap {
+        inner: c_io,
+        write_sizes: Arc::clone(&recorded),
+        remaining_in_frame: 0,
+    };
+
+    let cfg = Config {
+        version: Version::V1,
+        keepalive_disabled: true,
+        max_frame_size: 16_384,
+        shaping: ShapingConfig {
+            frame_min: 512,
+            frame_max: 8_192,
+            keepalive_jitter: 0.0,
+        },
+        ..Default::default()
+    };
+
+    let cli = Session::client(tap, cfg)?;
+    let srv = Session::server(s_io, no_keepalive_cfg(Version::V1))?;
+
+    let payload = vec![0x5Au8; 512 * 1024];
+    let reader_task = tokio::spawn(async move {
+        let mut st = srv.accept_stream().await?;
+        let mut got = Vec::new();
+        st.read_to_end(&mut got).await?;
+        Ok::<(Vec<u8>, Session), Box<dyn std::error::Error + Send + Sync>>((got, srv))
+    });
+
+    let mut st = cli.open_stream().await?;
+    st.write_all(&payload).await?;
+    st.shutdown().await?;
+    let (got, srv) = reader_task.await??;
+    assert_eq!(got, payload);
+    cli.close().await;
+    srv.close().await;
+
+    let frames = recorded.lock().map_err(|_| "lock poisoned")?.clone();
+    let mut distinct_psh = HashSet::new();
+    let mut saw_syn = false;
+    let mut saw_fin = false;
+    for (cmd, frame_len, wire_len) in frames {
+        // CRITICAL anti-DPI check: EVERY write contains [8B hdr | payload] coalesced!
+        assert_eq!(wire_len, HEADER_SIZE + usize::from(frame_len));
+        match cmd {
+            CMD_SYN => saw_syn = true,
+            CMD_FIN => saw_fin = true,
+            CMD_PSH => {
+                distinct_psh.insert(frame_len);
+                assert!(usize::from(frame_len) <= 8_192);
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_syn);
+    assert!(saw_fin);
+    assert!(
+        distinct_psh.len() >= 15,
+        "expected randomized frame sizes, got {} distinct",
+        distinct_psh.len()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_wrong_sid_parity_and_duplicate_sid() -> TestResult {
+    // 1. Server receives even sid from peer (Client must only send odd).
+    {
+        let (mut raw_client, srv_io) = duplex(1024);
+        let srv = Session::server(srv_io, no_keepalive_cfg(Version::V1))?;
+        let bad_syn = [1u8, CMD_SYN, 0, 0, 2, 0, 0, 0]; // sid=2 (even!)
+        raw_client.write_all(&bad_syn).await?;
+        let res = srv.accept_stream().await;
+        assert!(res.is_err());
+        srv.close().await;
+    }
+    // 2. Server receives duplicate active sid=1.
+    {
+        let (mut raw_client, srv_io) = duplex(1024);
+        let srv = Session::server(srv_io, no_keepalive_cfg(Version::V1))?;
+        let syn1 = [1u8, CMD_SYN, 0, 0, 1, 0, 0, 0];
+        raw_client.write_all(&syn1).await?;
+        let _s1 = srv.accept_stream().await?;
+        raw_client.write_all(&syn1).await?;
+        // Wait briefly for recv_loop to reject duplicate SYN.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(srv.is_closed());
+        srv.close().await;
+    }
+    // 3. v1 session rejects cmdUPD.
+    {
+        let (mut raw_client, srv_io) = duplex(1024);
+        let srv = Session::server(srv_io, no_keepalive_cfg(Version::V1))?;
+        let mut bad_upd = [1u8, CMD_UPD, 8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        bad_upd[1] = CMD_UPD;
+        raw_client.write_all(&bad_upd).await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(srv.is_closed());
+        srv.close().await;
+    }
+    // 4. v2 session rejects cmdUPD where consumed > num_written.
+    {
+        let (mut raw_server, cli_io) = duplex(1024);
+        let cli = Session::client(cli_io, no_keepalive_cfg(Version::V2))?;
+        let _st = cli.open_stream().await?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut upd = Vec::from([2u8, CMD_UPD, 8, 0, 1, 0, 0, 0]);
+        upd.extend_from_slice(&1024u32.to_le_bytes()); // consumed=1024 > written=0
+        upd.extend_from_slice(&262_144u32.to_le_bytes());
+        raw_server.write_all(&upd).await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(cli.is_closed());
+        cli.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn half_close_preserves_reverse_direction_data() -> TestResult {
+    let (c_io, s_io) = duplex(16 * 1024);
+    let cli = Session::client(c_io, no_keepalive_cfg(Version::V1))?;
+    let srv = Session::server(s_io, no_keepalive_cfg(Version::V1))?;
+
+    let srv_task = tokio::spawn(async move {
+        let mut st = srv.accept_stream().await?;
+        let mut req = Vec::new();
+        st.read_to_end(&mut req).await?; // waits for client FIN
+        assert_eq!(req, b"request-body");
+        // Write response AFTER receiving client half-close!
+        st.write_all(b"response-after-half-close").await?;
+        st.shutdown().await?;
+        Ok::<Session, Box<dyn std::error::Error + Send + Sync>>(srv)
+    });
+
+    let mut st = cli.open_stream().await?;
+    st.write_all(b"request-body").await?;
+    st.shutdown().await?; // sends FIN, read half stays open!
+
+    let mut resp = Vec::new();
+    st.read_to_end(&mut resp).await?;
+    assert_eq!(resp, b"response-after-half-close");
+
+    let srv = srv_task.await??;
+    srv.close().await;
+    cli.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn keepalive_emits_nop_with_jitter_and_no_task_leak_on_drop() -> TestResult {
+    let (mut raw_srv, cli_io) = duplex(4096);
+    let cfg = Config {
+        version: Version::V1,
+        keepalive_disabled: false,
+        keepalive_interval: Duration::from_millis(30),
+        keepalive_timeout: Duration::from_millis(200),
+        shaping: ShapingConfig {
+            frame_min: 0,
+            frame_max: 0,
+            keepalive_jitter: 0.2,
+        },
+        ..Default::default()
+    };
+    let cli = Session::client(cli_io, cfg)?;
+    let mut hdr = [0u8; HEADER_SIZE];
+    tokio::time::timeout(Duration::from_millis(200), raw_srv.read_exact(&mut hdr)).await??;
+    assert_eq!(hdr[0], 1);
+    assert_eq!(hdr[1], CMD_NOP);
+
+    // Dropping Session without calling close() triggers immediate shutdown.
+    drop(cli);
+    let mut tail = [0u8; 8];
+    let res = tokio::time::timeout(Duration::from_millis(200), raw_srv.read(&mut tail)).await?;
+    assert_eq!(res?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn max_streams_limit_enforced_cleanly() -> TestResult {
+    let (c_io, s_io) = duplex(16 * 1024);
+    let cfg = Config {
+        max_streams: 2,
+        keepalive_disabled: true,
+        ..Default::default()
+    };
+    let cli = Session::client(c_io, cfg.clone())?;
+    let srv = Session::server(s_io, cfg)?;
+
+    let s1 = cli.open_stream().await?;
+    let s2 = cli.open_stream().await?;
+    assert!(cli.open_stream().await.is_err());
+
+    let r1 = srv.accept_stream().await?;
+    let r2 = srv.accept_stream().await?;
+    assert_eq!(cli.num_streams(), 2);
+    assert_eq!(srv.num_streams(), 2);
+
+    drop(s1);
+    drop(s2);
+    drop(r1);
+    drop(r2);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(cli.num_streams(), 0);
+    assert_eq!(srv.num_streams(), 0);
+
+    cli.close().await;
+    srv.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn out_of_order_odd_sids_from_go_peer_accepted() -> TestResult {
+    // Go smux releases nextStreamIDLock before enqueueing cmdSYN, so sid=5 can arrive before sid=3.
+    let (mut raw_cli, srv_io) = duplex(4096);
+    let srv = Session::server(srv_io, no_keepalive_cfg(Version::V1))?;
+    raw_cli.write_all(&[1u8, CMD_SYN, 0, 0, 5, 0, 0, 0]).await?;
+    raw_cli.write_all(&[1u8, CMD_SYN, 0, 0, 3, 0, 0, 0]).await?;
+
+    let s5 = srv.accept_stream().await?;
+    let s3 = srv.accept_stream().await?;
+    assert_eq!(s5.id(), 5);
+    assert_eq!(s3.id(), 3);
+    srv.close().await;
+    Ok(())
+}
