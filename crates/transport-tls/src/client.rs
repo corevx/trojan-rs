@@ -195,7 +195,9 @@ impl TlsClientConnector {
         if !opts.alpn.is_empty() {
             config.alpn_protocols = opts.alpn.clone();
         }
-        if !opts.enable_session_resumption {
+        // Force session resumption off whenever certificate pinning is active so a
+        // cached TLS 1.3 PSK ticket can never bypass `ServerCertVerifier` after rotation.
+        if !opts.enable_session_resumption || pin_sha256.is_some() {
             config.resumption = rustls::client::Resumption::disabled();
         }
 

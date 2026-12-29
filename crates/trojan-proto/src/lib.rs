@@ -30,7 +30,7 @@ pub use wire::{
     REVERSE_CONN_DOMAIN, TargetAddr, TrojanRequest, UDP_CONN_DOMAIN, UdpPacket,
     build_request_header, build_request_with_payload, build_reverse_header,
     build_udp_associate_header, decode_udp_packet, encode_udp_packet, parse_request_header,
-    read_trojan_tail, read_udp_packet,
+    parse_simplesocks_header, read_simplesocks_header, read_trojan_tail, read_udp_packet,
 };
 
 /// Pure fuzz-entry helpers (invoked by `fuzz/fuzz_targets/*` and unit tests).

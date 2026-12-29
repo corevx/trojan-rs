@@ -297,6 +297,7 @@ struct SessionInner {
     go_away: AtomicBool,
     session_active: AtomicBool,
     session_buffered: AtomicU32,
+    rx_stream_stalled: AtomicBool,
     bucket_notify: Notify,
 
     streams: Mutex<SessionStreams>,
@@ -478,12 +479,25 @@ impl SessionInner {
         Some(fin_seq)
     }
 
-    fn enqueue_reject_fin(&self, sid: u32) {
-        if let Ok(mut sq) = self.send_queue.lock() {
-            sq.pending_fins.entry(sid).or_insert((0, None));
-            sq.ensure_in_rr(sid);
+    fn enqueue_reject_fin(&self, sid: u32) -> bool {
+        let max_pending = self.config.max_streams.saturating_mul(2).clamp(32, 4096);
+        let accepted = if let Ok(mut sq) = self.send_queue.lock() {
+            if sq.pending_fins.contains_key(&sid) {
+                true
+            } else if sq.pending_fins.len() >= max_pending {
+                false
+            } else {
+                sq.pending_fins.insert(sid, (0, None));
+                sq.ensure_in_rr(sid);
+                true
+            }
+        } else {
+            false
+        };
+        if accepted {
+            self.send_notify.notify_one();
         }
-        self.send_notify.notify_one();
+        accepted
     }
 
     fn try_enqueue_ctrl(&self, cmd: u8, sid: u32) -> bool {
@@ -578,6 +592,7 @@ impl Session {
             go_away: AtomicBool::new(false),
             session_active: AtomicBool::new(false),
             session_buffered: AtomicU32::new(0),
+            rx_stream_stalled: AtomicBool::new(false),
             bucket_notify: Notify::new(),
             streams: Mutex::new(SessionStreams::new()),
             send_queue: Mutex::new(SendQueueState::new()),
@@ -1090,7 +1105,12 @@ async fn recv_loop<R: AsyncRead + Unpin>(
                     Ok(Ok(Some(entry))) => {
                         if accept_tx.try_send(Arc::clone(&entry)).is_err() {
                             inner.remove_stream(hdr.sid);
-                            inner.enqueue_reject_fin(hdr.sid);
+                            if !inner.enqueue_reject_fin(hdr.sid) {
+                                inner.fail_with(
+                                    "pending FIN queue overflow (accept backlog flood)".to_string(),
+                                );
+                                return;
+                            }
                         } else if inner.config.version == Version::V2
                             && inner.config.max_stream_buffer != INITIAL_PEER_WINDOW
                         {
@@ -1103,8 +1123,11 @@ async fn recv_loop<R: AsyncRead + Unpin>(
                         }
                     }
                     Ok(Ok(None)) => {
-                        // Concurrency limit reached: refuse cleanly without killing session.
-                        inner.enqueue_reject_fin(hdr.sid);
+                        // Concurrency limit reached: refuse cleanly unless reject FIN queue overflows.
+                        if !inner.enqueue_reject_fin(hdr.sid) {
+                            inner.fail_with("pending FIN queue overflow (SYN flood)".to_string());
+                            return;
+                        }
                     }
                     Ok(Err(dup_err)) => {
                         inner.fail_with(dup_err.to_string());
@@ -1198,6 +1221,14 @@ async fn recv_loop<R: AsyncRead + Unpin>(
                         break;
                     }
                     if let Some(notify) = wait_notify {
+                        struct StallGuard<'a>(&'a AtomicBool);
+                        impl Drop for StallGuard<'_> {
+                            fn drop(&mut self) {
+                                self.0.store(false, Ordering::Release);
+                            }
+                        }
+                        inner.rx_stream_stalled.store(true, Ordering::Release);
+                        let _stall_guard = StallGuard(&inner.rx_stream_stalled);
                         let notified = notify.notified();
                         tokio::select! {
                             _ = notified => {}
@@ -1302,7 +1333,14 @@ async fn send_loop<W: AsyncWrite + Unpin>(
             inner.ctrl_space_notify.notify_waiters();
         }
 
-        if let Err(e) = writer.write_all(&frame_buf).await {
+        let write_res = tokio::select! {
+            res = writer.write_all(&frame_buf) => res,
+            _ = shutdown_rx.changed() => {
+                let _ = writer.shutdown().await;
+                return;
+            }
+        };
+        if let Err(e) = write_res {
             inner.fail_with(format!("socket write error: {e}"));
             return;
         }
@@ -1313,7 +1351,13 @@ async fn send_loop<W: AsyncWrite + Unpin>(
             .ok()
             .is_some_and(|sq| sq.ctrl.is_empty() && sq.upd_order.is_empty() && sq.data_frame_count == 0 && sq.pending_fins.is_empty());
         if queue_empty {
-            let _ = writer.flush().await;
+            tokio::select! {
+                _ = writer.flush() => {}
+                _ = shutdown_rx.changed() => {
+                    let _ = writer.shutdown().await;
+                    return;
+                }
+            }
         }
 
         if frame_buf.capacity() > HIGH_WATER_MARK {
@@ -1371,7 +1415,8 @@ async fn keepalive_loop(inner: Arc<SessionInner>, mut shutdown_rx: watch::Receiv
                 if !inner.session_active.swap(false, Ordering::AcqRel) {
                     let stalled_on_bucket = inner.session_buffered.load(Ordering::Acquire) as usize
                         >= inner.config.max_receive_buffer;
-                    if !stalled_on_bucket {
+                    let stalled_on_stream = inner.rx_stream_stalled.load(Ordering::Acquire);
+                    if !stalled_on_bucket && !stalled_on_stream {
                         inner.fail_with(SmuxError::KeepAliveTimeout.to_string());
                         return;
                     }

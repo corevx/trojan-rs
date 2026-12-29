@@ -10,6 +10,7 @@ use rustls::sign::CertifiedKey;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
+use zeroize::Zeroizing;
 
 use crate::error::TlsError;
 
@@ -40,7 +41,7 @@ pub fn load_certified_key(
     provider: &CryptoProvider,
 ) -> Result<Arc<CertifiedKey>, TlsError> {
     let cert_bytes = std::fs::read(cert_path)?;
-    let key_bytes = std::fs::read(key_path)?;
+    let key_bytes = Zeroizing::new(std::fs::read(key_path)?);
     load_certified_key_from_pem(&cert_bytes, &key_bytes, provider)
 }
 
@@ -117,8 +118,15 @@ struct FileSnapshot {
     cert_len: u64,
     key_mtime: Option<SystemTime>,
     key_len: u64,
-    cert_bytes: Vec<u8>,
-    key_bytes: Vec<u8>,
+    cert_sha256: [u8; 32],
+    key_sha256: [u8; 32],
+}
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_slice());
+    out
 }
 
 struct ResolverState {
@@ -169,16 +177,21 @@ impl HotReloadCertResolver {
         let cert_meta = std::fs::metadata(&cert_path)?;
         let key_meta = std::fs::metadata(&key_path)?;
         let cert_bytes = std::fs::read(&cert_path)?;
-        let key_bytes = std::fs::read(&key_path)?;
+        let key_bytes = Zeroizing::new(std::fs::read(&key_path)?);
         let key = load_certified_key_from_pem(&cert_bytes, &key_bytes, &provider)?;
+
+        let cert_sha256 = sha256_bytes(&cert_bytes);
+        let key_sha256 = sha256_bytes(&key_bytes);
+        // `key_bytes` is zeroized and dropped right here; never retained on the heap.
+        drop(key_bytes);
 
         let snapshot = FileSnapshot {
             cert_mtime: cert_meta.modified().ok(),
             cert_len: cert_meta.len(),
             key_mtime: key_meta.modified().ok(),
             key_len: key_meta.len(),
-            cert_bytes,
-            key_bytes,
+            cert_sha256,
+            key_sha256,
         };
 
         Ok(Self {
@@ -237,11 +250,15 @@ impl HotReloadCertResolver {
         }
 
         let cert_bytes = std::fs::read(&self.cert_path)?;
-        let key_bytes = std::fs::read(&self.key_path)?;
+        let key_bytes = Zeroizing::new(std::fs::read(&self.key_path)?);
+        let cert_sha256 = sha256_bytes(&cert_bytes);
+        let key_sha256 = sha256_bytes(&key_bytes);
 
         {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            if state.snapshot.cert_bytes == cert_bytes && state.snapshot.key_bytes == key_bytes {
+            if state.snapshot.cert_sha256 == cert_sha256
+                && state.snapshot.key_sha256 == key_sha256
+            {
                 // Only metadata (e.g., mtime from touch) changed; advance snapshot without reload.
                 state.snapshot.cert_mtime = cert_mtime;
                 state.snapshot.key_mtime = key_mtime;
@@ -252,6 +269,7 @@ impl HotReloadCertResolver {
         }
 
         let new_key = load_certified_key_from_pem(&cert_bytes, &key_bytes, &self.provider)?;
+        drop(key_bytes);
         let new_leaf_fp = new_key
             .cert
             .first()
@@ -266,8 +284,8 @@ impl HotReloadCertResolver {
             cert_len,
             key_mtime,
             key_len,
-            cert_bytes,
-            key_bytes,
+            cert_sha256,
+            key_sha256,
         };
         tracing::info!(
             generation = state.generation,

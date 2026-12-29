@@ -458,3 +458,124 @@ async fn out_of_order_odd_sids_from_go_peer_accepted() -> TestResult {
     srv.close().await;
     Ok(())
 }
+
+/// Stream whose write side permanently stalls (`Pending`) to simulate TCP window=0.
+struct StalledWriteStream<R> {
+    reader: R,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for StalledWriteStream<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncWrite for StalledWriteStream<R> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn syn_flood_with_blocked_writer_closes_session_bounded() -> TestResult {
+    let (mut raw_cli, srv_read) = duplex(16 * 1024);
+    let stalled = StalledWriteStream { reader: srv_read };
+    let cfg = Config {
+        max_streams: 2,
+        keepalive_disabled: true,
+        ..Default::default()
+    };
+    let srv = Session::server(stalled, cfg)?;
+
+    // Send 100 distinct odd SYNs while write side is stalled (exceeds max_streams=2
+    // and max_pending_fins clamp=32).
+    let mut burst = Vec::with_capacity(100 * HEADER_SIZE);
+    for i in 0..100u32 {
+        let sid = 1 + i * 2;
+        burst.push(1);
+        burst.push(CMD_SYN);
+        burst.extend_from_slice(&0u16.to_le_bytes());
+        burst.extend_from_slice(&sid.to_le_bytes());
+    }
+    raw_cli.write_all(&burst).await?;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !srv.is_closed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(srv.is_closed());
+    srv.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v1_stalled_stream_does_not_trigger_keepalive_timeout() -> TestResult {
+    let (c_io, s_io) = duplex(128 * 1024);
+    let srv_cfg = Config {
+        version: Version::V1,
+        keepalive_disabled: false,
+        keepalive_interval: Duration::from_millis(25),
+        keepalive_timeout: Duration::from_millis(60),
+        max_frame_size: 4096,
+        max_stream_buffer: 8192,
+        max_receive_buffer: 1024 * 1024, // much larger than single stream cap
+        ..Default::default()
+    };
+    let cli_cfg = Config {
+        version: Version::V1,
+        keepalive_disabled: true,
+        max_frame_size: 4096,
+        max_stream_buffer: 8192,
+        max_receive_buffer: 1024 * 1024,
+        ..Default::default()
+    };
+
+    let cli = Session::client(c_io, cli_cfg)?;
+    let srv = Session::server(s_io, srv_cfg)?;
+
+    let mut cst = cli.open_stream().await?;
+    let mut sst = srv.accept_stream().await?;
+
+    // Send 3x single-stream buffer without reading so recv_loop stalls on drain_notify.
+    let payload = vec![0x42u8; 24 * 1024];
+    let wt = tokio::spawn(async move {
+        cst.write_all(&payload).await?;
+        cst.shutdown().await?;
+        Ok::<(Vec<u8>, Session), Box<dyn std::error::Error + Send + Sync>>((payload, cli))
+    });
+
+    // Wait >3x keepalive_timeout while stream buffer is full and unread.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert!(
+        !srv.is_closed(),
+        "v1 single-stream backpressure must NOT trip KeepAliveTimeout"
+    );
+
+    // Drain stream and verify all bytes arrive intact.
+    let mut got = Vec::new();
+    sst.read_to_end(&mut got).await?;
+    let (want, cli) = wt.await??;
+    assert_eq!(got, want);
+
+    cli.close().await;
+    srv.close().await;
+    Ok(())
+}

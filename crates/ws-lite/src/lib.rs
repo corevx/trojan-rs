@@ -53,6 +53,10 @@ pub const HIGH_WATER_MARK: usize = 256 * 1024;
 /// Steady-state capacity retained when shrinking an oversized buffer.
 pub const SHRINK_TARGET_CAPACITY: usize = 64 * 1024;
 
+/// Hard upper bound on queued outbound control frames (prevents Ping-flood OOM
+/// when the peer stops reading).
+pub const MAX_PENDING_CTRL_FRAMES: usize = 32;
+
 /// RFC 6455 opcodes.
 pub(crate) const OP_CONTINUATION: u8 = 0x0;
 pub(crate) const OP_TEXT: u8 = 0x1;

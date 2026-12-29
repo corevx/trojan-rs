@@ -12,8 +12,9 @@ use trojan_proto::{
     ProtoError, REVERSE_CONN_DOMAIN, ReverseFrame, ReverseUserAcl, RewindStream, SniffConfig,
     SniffOutcome, TargetAddr, UserHash, build_request_header, build_request_with_payload,
     build_reverse_header, build_udp_associate_header, decode_udp_packet, encode_udp_packet,
-    fuzz_entries, hash_password, parse_port_ranges, parse_request_header, read_frame,
-    read_udp_packet, sniff_and_auth, write_frame,
+    fuzz_entries, hash_password, parse_port_ranges, parse_request_header,
+    parse_simplesocks_header, read_frame, read_simplesocks_header, read_udp_packet,
+    sniff_and_auth, write_frame,
 };
 
 #[test]
@@ -571,4 +572,35 @@ fn fuzz_entries_do_not_panic_on_malformed_inputs() {
         fuzz_entries::fuzz_udp_packet(input);
         fuzz_entries::fuzz_reverse_frame(input);
     }
+}
+
+#[tokio::test]
+async fn simplesocks_header_has_no_trailing_crlf_and_preserves_payload() {
+    // Wire format: [Cmd=0x01][ATYP=0x03][len=11]["example.com"][port=443 BE][payload...]
+    let mut raw = vec![0x01, 0x03, 11];
+    raw.extend_from_slice(b"example.com");
+    raw.extend_from_slice(&443u16.to_be_bytes());
+    raw.extend_from_slice(b"PAYLOAD");
+
+    let (cmd, target, consumed) = match parse_simplesocks_header(&raw) {
+        Ok(v) => v,
+        Err(e) => panic!("{e}"),
+    };
+    assert_eq!(cmd, Command::Connect);
+    assert_eq!(target, TargetAddr::domain("example.com", 443));
+    assert_eq!(raw.get(consumed..), Some(b"PAYLOAD".as_slice()));
+
+    let mut cursor = std::io::Cursor::new(raw);
+    let (acmd, atarget) = match read_simplesocks_header(&mut cursor).await {
+        Ok(v) => v,
+        Err(e) => panic!("{e}"),
+    };
+    assert_eq!(acmd, Command::Connect);
+    assert_eq!(atarget, TargetAddr::domain("example.com", 443));
+    let mut rest = Vec::new();
+    cursor
+        .read_to_end(&mut rest)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(rest.as_slice(), b"PAYLOAD");
 }

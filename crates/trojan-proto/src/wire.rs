@@ -392,14 +392,32 @@ pub fn parse_request_header(input: &[u8]) -> Result<(TrojanRequest, usize), Prot
     ))
 }
 
-/// Reads `[Cmd][ATYP][Addr][Port BE][CRLF]` from an async reader after the 58-byte prefix
-/// has been validated, strictly checking the trailing CRLF bytes.
-pub async fn read_trojan_tail<R: AsyncRead + Unpin>(
+/// Reads `[Cmd][ATYP][Addr][Port BE]` (without a trailing CRLF), matching
+/// `trojan-go/tunnel/simplesocks/server.go` for multiplexed (`MUX_CONN` / `0x7f`) sub-streams.
+pub async fn read_simplesocks_header<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<(Command, TargetAddr), ProtoError> {
     let cmd_byte = reader.read_u8().await.map_err(map_eof)?;
     let command = Command::try_from(cmd_byte)?;
     let target = TargetAddr::read_from(reader).await?;
+    Ok((command, target))
+}
+
+/// Parses `[Cmd][ATYP][Addr][Port BE]` (without a trailing CRLF) from a byte slice,
+/// returning `(Command, TargetAddr, bytes_consumed)`.
+pub fn parse_simplesocks_header(input: &[u8]) -> Result<(Command, TargetAddr, usize), ProtoError> {
+    let (&cmd_byte, rest) = input.split_first().ok_or(ProtoError::UnexpectedEof)?;
+    let command = Command::try_from(cmd_byte)?;
+    let (target, consumed) = TargetAddr::decode(rest)?;
+    Ok((command, target, 1 + consumed))
+}
+
+/// Reads `[Cmd][ATYP][Addr][Port BE][CRLF]` from an async reader after the 58-byte prefix
+/// has been validated, strictly checking the trailing CRLF bytes.
+pub async fn read_trojan_tail<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<(Command, TargetAddr), ProtoError> {
+    let (command, target) = read_simplesocks_header(reader).await?;
     let mut crlf = [0u8; 2];
     reader.read_exact(&mut crlf).await.map_err(map_eof)?;
     if crlf != CRLF {

@@ -124,6 +124,7 @@ pub async fn run_client(
                 .effective_stream_idle_secs()
                 .map(Duration::from_secs),
             max_conns: cfg.reverse.max_conns_per_port.max(1),
+            handshake_timeout: Duration::from_secs(cfg.handshake_timeout_secs.clamp(1, 15)),
             shaping,
             shutdown_rx: shutdown_rx.clone(),
         };
@@ -150,6 +151,7 @@ pub struct ReverseForwardParams {
     pub stream_buffer: usize,
     pub stream_idle: Option<Duration>,
     pub max_conns: usize,
+    pub handshake_timeout: Duration,
     pub shaping: SmuxShapingConfig,
     pub shutdown_rx: watch::Receiver<bool>,
 }
@@ -178,7 +180,14 @@ pub async fn run_reverse_forward_once(
     };
     let _ = tcp.set_nodelay(true);
 
-    let mut underlay = match wrap_transport(tcp, params.tls_connector.as_deref(), params.ws_cfg.as_deref()).await {
+    let mut underlay = match wrap_transport(
+        tcp,
+        params.tls_connector.as_deref(),
+        params.ws_cfg.as_deref(),
+        params.handshake_timeout,
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             if let Some(tx) = ready_tx.take() {
@@ -443,12 +452,19 @@ async fn wrap_transport(
     tcp: TcpStream,
     tls: Option<&TlsClientConnector>,
     ws: Option<&WsClientConfig>,
+    handshake_timeout: Duration,
 ) -> Result<BoxedStream, String> {
+    let ws_timeout = if handshake_timeout.is_zero() {
+        Duration::from_secs(15)
+    } else {
+        handshake_timeout
+    };
     match (tls, ws) {
         (Some(tls_conn), Some(ws_cfg)) => {
             let tls_stream = tls_conn.connect(tcp, None).await.map_err(|e| e.to_string())?;
-            let ws_stream = ws_connect(tls_stream, ws_cfg)
+            let ws_stream = tokio::time::timeout(ws_timeout, ws_connect(tls_stream, ws_cfg))
                 .await
+                .map_err(|_| "wss handshake timeout".to_owned())?
                 .map_err(|e| e.to_string())?;
             Ok(BoxedStream(Box::pin(ws_stream)))
         }
@@ -457,7 +473,10 @@ async fn wrap_transport(
             Ok(BoxedStream(Box::pin(tls_stream)))
         }
         (None, Some(ws_cfg)) => {
-            let ws_stream = ws_connect(tcp, ws_cfg).await.map_err(|e| e.to_string())?;
+            let ws_stream = tokio::time::timeout(ws_timeout, ws_connect(tcp, ws_cfg))
+                .await
+                .map_err(|_| "ws_plain handshake timeout".to_owned())?
+                .map_err(|e| e.to_string())?;
             Ok(BoxedStream(Box::pin(ws_stream)))
         }
         (None, None) => Ok(BoxedStream(Box::pin(tcp))),

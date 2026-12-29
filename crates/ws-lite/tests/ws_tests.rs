@@ -431,3 +431,115 @@ async fn streaming_fragmented_message_over_limit_rejected() -> TestResult {
     assert!(res.is_err());
     Ok(())
 }
+
+/// Simulates a stalled peer (writes always return `Pending`) so we can verify
+/// `pending_ctrl` stays bounded under Ping flood while still emitting `OP_CLOSE`.
+struct BlockedWriteStream {
+    incoming: Vec<u8>,
+    pos: usize,
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    blocked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AsyncRead for BlockedWriteStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let rem = self.incoming.len().saturating_sub(self.pos);
+        if rem == 0 {
+            return Poll::Pending;
+        }
+        let take = rem.min(buf.remaining());
+        let end = self.pos.saturating_add(take);
+        if let Some(slice) = self.incoming.get(self.pos..end) {
+            buf.put_slice(slice);
+            self.pos = end;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for BlockedWriteStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.blocked.load(std::sync::atomic::Ordering::Acquire) {
+            return Poll::Pending;
+        }
+        if let Ok(mut g) = self.writes.lock() {
+            g.push(buf.to_vec());
+        }
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.blocked.load(std::sync::atomic::Ordering::Acquire) {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn ping_flood_bounds_pending_ctrl_and_preserves_close() -> TestResult {
+    let mut incoming = Vec::new();
+    // 100 Pings followed by a Close frame while write side is blocked.
+    for i in 0..100u8 {
+        incoming.extend_from_slice(&build_client_frame(0x9, true, 0, &[i], true));
+    }
+    incoming.extend_from_slice(&build_client_frame(0x8, true, 0, &1000u16.to_be_bytes(), true));
+
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let stream = BlockedWriteStream {
+        incoming,
+        pos: 0,
+        writes: Arc::clone(&writes),
+        blocked: Arc::clone(&blocked),
+    };
+    let mut srv = WsStream::new_server(stream, BytesMut::new(), true);
+    let mut buf = [0u8; 32];
+    let n = srv.read(&mut buf).await?;
+    assert_eq!(n, 0); // Close returned EOF
+
+    // Unblock writes and flush queued control frames.
+    blocked.store(false, std::sync::atomic::Ordering::Release);
+    srv.flush().await?;
+
+    let frames = writes.lock().map_err(|_| "lock poisoned")?.clone();
+    assert!(
+        frames.len() <= ws_lite::MAX_PENDING_CTRL_FRAMES,
+        "expected <= {} queued ctrl frames, got {}",
+        ws_lite::MAX_PENDING_CTRL_FRAMES,
+        frames.len()
+    );
+    let last_opcode = frames.last().and_then(|f| f.first()).copied();
+    assert_eq!(last_opcode, Some(0x88)); // OP_CLOSE preserved!
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_connect_rejects_crlf_injection() -> TestResult {
+    let (c1, _s1) = duplex(1024);
+    let bad_path = ClientConfig::new("example.com", "/ws\r\nX-Evil: 1");
+    assert!(connect(c1, &bad_path).await.is_err());
+
+    let (c2, _s2) = duplex(1024);
+    let bad_host = ClientConfig::new("example.com\r\nX-Evil: 1", "/ws");
+    assert!(connect(c2, &bad_host).await.is_err());
+
+    let (c3, _s3) = duplex(1024);
+    let mut bad_origin = ClientConfig::new("example.com", "/ws");
+    bad_origin.origin = Some("https://example.com\r\nInjected: yes".to_string());
+    assert!(connect(c3, &bad_origin).await.is_err());
+    Ok(())
+}

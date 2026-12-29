@@ -63,6 +63,7 @@ struct ServerState {
     registry: Arc<PortRegistry>,
     ip_quota: Arc<IpQuotaTracker>,
     handshake_sem: Arc<Semaphore>,
+    fallback_sem: Arc<Semaphore>,
     handshake_timeout: Duration,
     sniff_cfg: SniffConfig,
     ws_enabled: bool,
@@ -141,12 +142,13 @@ pub async fn start_server(
         registry: Arc::clone(&registry),
         ip_quota: Arc::new(IpQuotaTracker::new(0)),
         handshake_sem: Arc::new(Semaphore::new(cfg.max_handshake_concurrency)),
+        fallback_sem: Arc::new(Semaphore::new(cfg.max_fallback_concurrency)),
         handshake_timeout,
         sniff_cfg: SniffConfig {
             sniff_window: Duration::from_millis(2500),
             tail_timeout: handshake_timeout,
         },
-        ws_enabled: cfg.websocket.enabled || cfg.websocket.plain || cfg.websocket.plain_port > 0,
+        ws_enabled: cfg.websocket.enabled,
         ws_cfg,
         fallback_target: cfg.fallback_target(),
         plain_http_response,
@@ -204,6 +206,10 @@ pub async fn start_server(
             ServerTlsOptions::new(PathBuf::from(&cfg.ssl.cert), PathBuf::from(&cfg.ssl.key));
         tls_opts.alpn = alpn;
         tls_opts.min_version = min_version;
+        if cfg.ssl.verify_hostname && !cfg.ssl.sni.is_empty() {
+            tls_opts.verify_sni = true;
+            tls_opts.expected_sni = Some(cfg.ssl.sni.clone());
+        }
         tls_opts.handshake_timeout = handshake_timeout;
         tls_opts.cert_check_rate = Duration::from_secs(cfg.ssl.cert_check_rate.max(1));
 
@@ -346,7 +352,7 @@ async fn handle_tls_conn(
             handle_fallback(prefixed, peer, &state).await;
         }
         OuterDemux::Tls(tls_stream) => {
-            let inner = match demux_http_or_trojan(*tls_stream, state.handshake_timeout).await {
+            let inner = match demux_http_or_trojan(*tls_stream, state.sniff_cfg.sniff_window).await {
                 Ok(i) => i,
                 Err(err) => {
                     tracing::debug!(peer = %peer, error = %err, "inner demux failed");
@@ -515,6 +521,10 @@ async fn handle_fallback<S>(mut client: S, peer: SocketAddr, state: &ServerState
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let Ok(_fb_permit) = Arc::clone(&state.fallback_sem).try_acquire_owned() else {
+        tracing::warn!(peer = %peer, "fallback concurrency limit reached; dropping connection");
+        return;
+    };
     if let Some(ref target) = state.fallback_target {
         match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target)).await {
             Ok(Ok(mut upstream)) => {
@@ -664,9 +674,11 @@ async fn handle_mux_session<S>(
         let hp = hash_prefix.clone();
         tokio::spawn(async move {
             let mut s = mux_stream;
-            let Ok(Ok((cmd, target))) =
-                tokio::time::timeout(Duration::from_secs(10), trojan_proto::read_trojan_tail(&mut s))
-                    .await
+            let Ok(Ok((cmd, target))) = tokio::time::timeout(
+                Duration::from_secs(10),
+                trojan_proto::read_simplesocks_header(&mut s),
+            )
+            .await
             else {
                 return;
             };

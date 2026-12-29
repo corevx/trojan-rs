@@ -274,6 +274,10 @@ where
     Ok(ServerHandshakeOutcome::Accepted(ws))
 }
 
+fn has_header_injection(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
 /// Performs an async client-side RFC 6455 HTTP/1.1 upgrade handshake.
 pub async fn connect<S>(mut stream: S, config: &ClientConfig) -> Result<WsStream<S>, WsError>
 where
@@ -282,6 +286,15 @@ where
     if !config.path.starts_with('/') {
         return Err(WsError::InvalidHttp(
             "WebSocket path must start with '/'".to_string(),
+        ));
+    }
+    if config.host.is_empty()
+        || has_header_injection(&config.host)
+        || has_header_injection(&config.path)
+        || config.origin.as_deref().is_some_and(has_header_injection)
+    {
+        return Err(WsError::InvalidHttp(
+            "WebSocket handshake header contains invalid control characters".to_string(),
         ));
     }
     let mut nonce = [0u8; 16];

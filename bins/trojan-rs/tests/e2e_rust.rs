@@ -354,6 +354,7 @@ async fn reverse_lifecycle_acl_shared_registry_v2_shaping_and_preempt() -> TestR
         stream_buffer: 262_144,
         stream_idle: None,
         max_conns: 128,
+        handshake_timeout: Duration::from_secs(5),
         shaping: SmuxShaping {
             frame_min: 4096,
             frame_max: 16384,
@@ -398,6 +399,7 @@ async fn reverse_lifecycle_acl_shared_registry_v2_shaping_and_preempt() -> TestR
         stream_buffer: 262_144,
         stream_idle: None,
         max_conns: 128,
+        handshake_timeout: Duration::from_secs(5),
         shaping: SmuxShaping::default(),
         shutdown_rx: c2_shut_rx,
     };
@@ -445,6 +447,7 @@ async fn reverse_lifecycle_acl_shared_registry_v2_shaping_and_preempt() -> TestR
         stream_buffer: 262_144,
         stream_idle: None,
         max_conns: 128,
+        handshake_timeout: Duration::from_secs(5),
         shaping: SmuxShaping::default(),
         shutdown_rx: p1_shut_rx,
     };
@@ -470,6 +473,7 @@ async fn reverse_lifecycle_acl_shared_registry_v2_shaping_and_preempt() -> TestR
         stream_buffer: 262_144,
         stream_idle: None,
         max_conns: 128,
+        handshake_timeout: Duration::from_secs(5),
         shaping: SmuxShaping::default(),
         shutdown_rx: p2_shut_rx,
     };
@@ -709,7 +713,8 @@ async fn cert_hot_reload_zero_drop_and_concurrency_stress() -> TestResult {
     let mut new_tls = conn2.connect(TcpStream::connect(tls_addr).await?, None).await?;
     new_tls.write_all(&hdr).await?;
     verify_echo(&mut new_tls, b"new-conn-sees-new-cert").await?;
-    // Fresh client pinned to old cert MUST be rejected after rotation.
+    // Both reused pinned connector (P1-1: resumption disabled with pin) and fresh connector MUST reject old cert.
+    assert!(conn1.connect(TcpStream::connect(tls_addr).await?, None).await.is_err());
     let conn1_fresh = make_tls_connector("localhost", false, Some(pin1))?;
     assert!(conn1_fresh.connect(TcpStream::connect(tls_addr).await?, None).await.is_err());
 
@@ -736,6 +741,186 @@ async fn cert_hot_reload_zero_drop_and_concurrency_stress() -> TestResult {
     assert_eq!(srv.registry.active_ports(), 0);
 
     srv.shutdown_and_wait().await;
+    echo_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn p1_sni_enforcement_fallback_cap_and_client_ws_timeout() -> TestResult {
+    let dir = TempDir::new()?;
+    let (cert, key, pin) = gen_self_signed_cert(dir.path(), "allowed.example")?;
+
+    // Fallback server that holds the first connection open until released.
+    let fb_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fb_addr = fb_listener.local_addr()?;
+    let fb_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fb_hits_clone = Arc::clone(&fb_hits);
+    let fb_release = Arc::new(tokio::sync::Notify::new());
+    let fb_release_clone = Arc::clone(&fb_release);
+    let fb_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = fb_listener.accept().await else {
+                break;
+            };
+            fb_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let rel = Arc::clone(&fb_release_clone);
+            tokio::spawn(async move {
+                rel.notified().await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+
+    let mut cfg = base_server_cfg(cert, key, "sni-pw").await?;
+    cfg.ssl.sni = "allowed.example".to_owned();
+    cfg.ssl.verify_hostname = true;
+    cfg.ssl.fallback_addr = fb_addr.ip().to_string();
+    cfg.ssl.fallback_port = fb_addr.port();
+    cfg.max_fallback_concurrency = 1;
+    let (srv, _tx) = start_with_shutdown(cfg).await?;
+    let tls_addr = srv.tls_addr.ok_or("missing tls_addr")?;
+
+    // P1-5: Wrong SNI must be rejected during TLS handshake; matching SNI succeeds.
+    let wrong_sni_conn = make_tls_connector("wrong.example", false, Some(pin.clone()))?;
+    assert!(wrong_sni_conn.connect(TcpStream::connect(tls_addr).await?, None).await.is_err());
+    let good_sni_conn = make_tls_connector("allowed.example", false, Some(pin))?;
+    let _ok_tls = good_sni_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    drop(_ok_tls);
+
+    // P1-6: With max_fallback_concurrency = 1, a 2nd concurrent fallback must be dropped without dialing upstream.
+    let mut c1 = TcpStream::connect(tls_addr).await?;
+    c1.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mut c2 = TcpStream::connect(tls_addr).await?;
+    c2.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await?;
+    let mut c2_buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), c2.read_to_end(&mut c2_buf)).await?;
+    assert!(c2_buf.is_empty(), "2nd fallback should be dropped cleanly");
+    assert_eq!(fb_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    fb_release.notify_waiters();
+    let _ = tokio::time::timeout(Duration::from_secs(2), c1.shutdown()).await;
+    srv.shutdown_and_wait().await;
+    fb_task.abort();
+
+    // P1-7: Client ws_connect must time out cleanly when peer never sends HTTP 101.
+    let hung = TcpListener::bind("127.0.0.1:0").await?;
+    let hung_addr = hung.local_addr()?;
+    let hung_task = tokio::spawn(async move {
+        let Ok((_s, _)) = hung.accept().await else {
+            return;
+        };
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+
+    let (_shut_tx, shut_rx) = watch::channel(false);
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let params = ReverseForwardParams {
+        remote_addr: hung_addr.to_string(),
+        remote_port: 27061,
+        target: "127.0.0.1:22".to_owned(),
+        user_hash: Arc::new(UserHash::from_password("pw")),
+        tls_connector: None,
+        ws_cfg: Some(Arc::new(WsClientConfig::new("127.0.0.1", "/"))),
+        use_v2: false,
+        idle_timeout_secs: 10,
+        stream_buffer: 65_536,
+        stream_idle: None,
+        max_conns: 8,
+        handshake_timeout: Duration::from_millis(300),
+        shaping: SmuxShaping::default(),
+        shutdown_rx: shut_rx,
+    };
+    let start = Instant::now();
+    let client_task = tokio::spawn(async move {
+        run_reverse_forward_once(&params, Some(ready_tx)).await
+    });
+    let r = tokio::time::timeout(Duration::from_secs(2), ready_rx).await??;
+    assert!(r.is_err());
+    assert!(r.err().unwrap_or_default().contains("timeout"));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let _ = client_task.await;
+    hung_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn mux_simplesocks_no_crlf_and_inner_1byte_probes() -> TestResult {
+    let dir = TempDir::new()?;
+    let (cert, key, pin) = gen_self_signed_cert(dir.path(), "localhost")?;
+    let (echo_addr, echo_task) = spawn_echo_server().await?;
+
+    // Fallback server echoing exact bytes received so we verify 1-byte 'G'/'a'/'X' all replay cleanly.
+    let fb_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fb_addr = fb_listener.local_addr()?;
+    let fb_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = fb_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf).await
+                    && let Some(data) = buf.get(..n)
+                {
+                    let _ = s.write_all(b"FB:").await;
+                    let _ = s.write_all(data).await;
+                    let _ = s.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let mut cfg = base_server_cfg(cert, key, "mux-pw").await?;
+    cfg.websocket.enabled = true;
+    cfg.ssl.fallback_addr = fb_addr.ip().to_string();
+    cfg.ssl.fallback_port = fb_addr.port();
+    cfg.handshake_timeout_secs = 15;
+    let (srv, _tx) = start_with_shutdown(cfg).await?;
+    let tls_addr = srv.tls_addr.ok_or("missing tls_addr")?;
+    let tls_conn = make_tls_connector("localhost", false, Some(pin))?;
+    let user_hash = UserHash::from_password("mux-pw");
+
+    // P0-W1: Trojan Mux(0x7f) + MUX_CONN + simplesocks header WITHOUT trailing CRLF.
+    let mut tls = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    let mux_hdr = build_request_header(
+        &user_hash,
+        Command::Mux,
+        &TargetAddr::domain(trojan_proto::MUX_CONN_DOMAIN, 0),
+    )?;
+    tls.write_all(&mux_hdr).await?;
+    tls.flush().await?;
+
+    let sess = SmuxSession::client(tls, SmuxConfig::default())?;
+    let mut stream = sess.open_stream().await?;
+    let mut ss_hdr = bytes::BytesMut::new();
+    ss_hdr.extend_from_slice(&[Command::Connect as u8]);
+    TargetAddr::from_ip_port(echo_addr.ip(), echo_addr.port()).encode(&mut ss_hdr)?;
+    // Payload starts immediately after port BE (NO \r\n!).
+    let payload = b"AB-mux-no-crlf-payload";
+    ss_hdr.extend_from_slice(payload);
+    stream.write_all(&ss_hdr).await?;
+    stream.flush().await?;
+    let mut got = vec![0u8; payload.len()];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut got)).await??;
+    assert_eq!(got.as_slice(), payload);
+    sess.close().await;
+
+    // P1-W3: Stalled 1-byte 'G', 'a', 'X' probes must all fall back within ~sniff_window (not 30s/15s).
+    for probe in [b'G', b'a', b'X'] {
+        let start = Instant::now();
+        let mut s = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+        s.write_all(&[probe]).await?;
+        s.flush().await?;
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await??;
+        assert_eq!(out.as_slice(), &[b'F', b'B', b':', probe]);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    srv.shutdown_and_wait().await;
+    fb_task.abort();
     echo_task.abort();
     Ok(())
 }

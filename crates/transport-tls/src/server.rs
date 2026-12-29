@@ -275,7 +275,7 @@ pub async fn demux_http_or_trojan<S: AsyncRead + AsyncWrite + Unpin>(
     let mut prefix = Vec::with_capacity(8);
     let mut byte = [0u8; 1];
 
-    let res = tokio::time::timeout(timeout, async {
+    let timed_out_res = tokio::time::timeout(timeout, async {
         while prefix.len() < 8 {
             let n = stream.read(&mut byte).await?;
             if n == 0 {
@@ -294,8 +294,24 @@ pub async fn demux_http_or_trojan<S: AsyncRead + AsyncWrite + Unpin>(
         }
         Ok(Some(false))
     })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "inner protocol sniff timed out"))??;
+    .await;
+
+    let res = match timed_out_res {
+        Ok(inner) => inner?,
+        Err(_) => {
+            if prefix.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "inner protocol sniff timed out",
+                ));
+            }
+            // Partial HTTP-method prefix stalled before completing: hand it off
+            // with all read bytes intact so caller can fall back without dropping
+            // or waiting a full 30s handshake timeout. Because HTTP methods are
+            // uppercase ASCII, Trojan's lowercase-hex scanner rejects immediately.
+            return Ok(InnerDemux::Trojan { prefix, stream });
+        }
+    };
 
     match res {
         None => Ok(InnerDemux::Eof),

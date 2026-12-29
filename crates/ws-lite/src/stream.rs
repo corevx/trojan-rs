@@ -8,8 +8,9 @@ use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::{
-    HIGH_WATER_MARK, MAX_CONTROL_PAYLOAD, MAX_MESSAGE_SIZE, OP_BINARY, OP_CLOSE, OP_CONTINUATION,
-    OP_PING, OP_PONG, OP_TEXT, READ_CHUNK_SIZE, SHRINK_TARGET_CAPACITY, WsError, mask_xor,
+    HIGH_WATER_MARK, MAX_CONTROL_PAYLOAD, MAX_MESSAGE_SIZE, MAX_PENDING_CTRL_FRAMES, OP_BINARY,
+    OP_CLOSE, OP_CONTINUATION, OP_PING, OP_PONG, OP_TEXT, READ_CHUNK_SIZE, SHRINK_TARGET_CAPACITY,
+    WsError, mask_xor,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -194,6 +195,13 @@ impl<S> WsStream<S> {
                 return;
             }
             self.close_sent = true;
+            // Never drop OP_CLOSE; if full and front isn't partially written, evict oldest Pong.
+            if self.pending_ctrl.len() >= MAX_PENDING_CTRL_FRAMES && self.ctrl_offset == 0 {
+                self.pending_ctrl.pop_front();
+            }
+        } else if self.pending_ctrl.len() >= MAX_PENDING_CTRL_FRAMES {
+            // Bound outbound control queue under Ping flood when peer stops reading.
+            return;
         }
         let mut frame = BytesMut::with_capacity(capped_len + 6);
         self.encode_frame(&mut frame, opcode, slice);

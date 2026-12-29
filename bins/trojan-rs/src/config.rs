@@ -107,6 +107,10 @@ pub struct AppConfig {
     #[serde(alias = "max-handshake-concurrency", alias = "max_handshake_concurrency")]
     pub max_handshake_concurrency: usize,
 
+    /// Global max concurrent fallback relay connections on server.
+    #[serde(alias = "max-fallback-concurrency", alias = "max_fallback_concurrency")]
+    pub max_fallback_concurrency: usize,
+
     /// Hard timeout (seconds) for TLS/WS/Trojan handshake.
     #[serde(alias = "handshake-timeout-secs", alias = "handshake_timeout_secs")]
     pub handshake_timeout_secs: u64,
@@ -128,6 +132,7 @@ impl Default for AppConfig {
             password: Vec::new(),
             log_level: None,
             max_handshake_concurrency: 256,
+            max_fallback_concurrency: 256,
             handshake_timeout_secs: 30,
             ssl: SslConfig::default(),
             websocket: WebsocketConfig::default(),
@@ -455,6 +460,9 @@ impl AppConfig {
         }
         if self.max_handshake_concurrency == 0 {
             self.max_handshake_concurrency = 256;
+        }
+        if self.max_fallback_concurrency == 0 {
+            self.max_fallback_concurrency = 256;
         }
         if self.handshake_timeout_secs == 0 {
             self.handshake_timeout_secs = 30;

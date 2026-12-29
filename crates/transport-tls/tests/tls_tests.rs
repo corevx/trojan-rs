@@ -160,7 +160,7 @@ async fn client_verify_false_pin_no_san_ip_and_hot_reload() {
     assert_eq!(resolver.generation(), 2);
     assert_eq!(resolver.active_leaf_sha256().as_deref(), Some(pin2.as_str()));
 
-    // New handshake now presents cert2 (matches pin2, rejects pin1).
+    // New handshake with a fresh connector matching pin2 succeeds.
     let mut c2_opts = ClientTlsOptions::new("localhost");
     c2_opts.verify_tls = false;
     c2_opts.cert_pin_sha256 = Some(pin2);
@@ -174,6 +174,18 @@ async fn client_verify_false_pin_no_san_ip_and_hot_reload() {
         let _ = accept_tls_or_fallback(si3, &srv_acc3, Duration::from_secs(5)).await;
     });
     assert!(connector2.connect(ci3, None).await.is_ok());
+
+    // Regression test for P1-1: REUSING the original pinned `connector` (which had
+    // enable_session_resumption = true) after cert rotation MUST still reject cert2.
+    let (ci4, si4) = tokio::io::duplex(16 * 1024);
+    let srv_acc4 = acceptor.clone();
+    let _srv4 = tokio::spawn(async move {
+        let _ = accept_tls_or_fallback(si4, &srv_acc4, Duration::from_secs(5)).await;
+    });
+    assert!(
+        connector.connect(ci4, None).await.is_err(),
+        "reused pinned connector must reject rotated cert (session resumption disabled)"
+    );
 
     // Sanity check direct HotReloadCertResolver type access.
     let provider = match install_default_crypto_provider() {
@@ -260,6 +272,21 @@ async fn non_tls_fallback_and_inner_http_trojan_demux() {
     let mut full = p2;
     full.extend_from_slice(&tail);
     assert_eq!(full.as_slice(), b"deadbeef");
+
+    // Regression test for P1-W3: 1-byte HTTP-method prefix ('G') that stalls past
+    // the short sniff window MUST preserve the byte for fallback rather than
+    // returning TimedOut and dropping the connection.
+    let (mut c_one, s_one) = tokio::io::duplex(1024);
+    c_one.write_all(b"G").await.unwrap_or_else(|e| panic!("{e}"));
+    let InnerDemux::Trojan { prefix: p3, .. } =
+        (match demux_http_or_trojan(s_one, Duration::from_millis(80)).await {
+            Ok(d) => d,
+            Err(e) => panic!("expected fallback prefix on partial HTTP timeout, got {e}"),
+        })
+    else {
+        panic!("expected Trojan fallback handoff for stalled 1-byte 'G'");
+    };
+    assert_eq!(p3.as_slice(), b"G");
 }
 
 #[tokio::test]

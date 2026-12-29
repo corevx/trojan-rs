@@ -574,6 +574,7 @@ async fn go_rust_bidirectional_interop() -> TestResult {
         stream_buffer: 262_144,
         stream_idle: None,
         max_conns: 128,
+        handshake_timeout: Duration::from_secs(10),
         shaping: SmuxShaping {
             frame_min: 4096,
             frame_max: 16384,
@@ -624,6 +625,7 @@ async fn go_rust_bidirectional_interop() -> TestResult {
         stream_buffer: 262_144,
         stream_idle: None,
         max_conns: 128,
+        handshake_timeout: Duration::from_secs(10),
         shaping: SmuxShaping::default(),
         shutdown_rx: rs2_shut_rx,
     };
