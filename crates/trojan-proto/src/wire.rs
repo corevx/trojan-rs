@@ -125,6 +125,11 @@ impl TargetAddr {
                 if len == 0 {
                     return Err(ProtoError::InvalidDomain("domain cannot be empty"));
                 }
+                if bytes.iter().any(|&b| b < 0x20 || b == 0x7f) {
+                    return Err(ProtoError::InvalidDomain(
+                        "domain contains ASCII control character",
+                    ));
+                }
                 dst.reserve(1 + 1 + usize::from(len) + 2);
                 dst.put_u8(0x03);
                 dst.put_u8(len);
@@ -191,6 +196,11 @@ impl TargetAddr {
                 let (host_bytes, port_bytes) = host_and_port
                     .split_at_checked(len)
                     .ok_or(ProtoError::UnexpectedEof)?;
+                if host_bytes.iter().any(|&b| b < 0x20 || b == 0x7f) {
+                    return Err(ProtoError::InvalidDomain(
+                        "domain contains ASCII control character",
+                    ));
+                }
                 let host = std::str::from_utf8(host_bytes).map_err(|_| ProtoError::InvalidUtf8)?;
                 let port_arr: [u8; 2] = port_bytes
                     .try_into()
@@ -247,6 +257,11 @@ impl TargetAddr {
                 reader.read_exact(&mut buf).await.map_err(map_eof)?;
                 let (host_bytes, port_bytes) =
                     buf.split_at_checked(len).ok_or(ProtoError::UnexpectedEof)?;
+                if host_bytes.iter().any(|&b| b < 0x20 || b == 0x7f) {
+                    return Err(ProtoError::InvalidDomain(
+                        "domain contains ASCII control character",
+                    ));
+                }
                 let host = std::str::from_utf8(host_bytes).map_err(|_| ProtoError::InvalidUtf8)?;
                 let port_arr: [u8; 2] = port_bytes
                     .try_into()

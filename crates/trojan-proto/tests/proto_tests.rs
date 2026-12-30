@@ -1,12 +1,11 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use secrecy::SecretString;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use trojan_proto::{
-    Authenticator, BindCode, Command, DEFAULT_PREEMPT_ALERT_WINDOW,
+    Authenticator, BindCode, CRLF, Command, DEFAULT_PREEMPT_ALERT_WINDOW,
     DEFAULT_PREEMPT_COOLDOWN, FallbackReason, HASH_LEN, HeaderScanState, HeaderScanner,
     IpQuotaTracker, MAX_REWIND_CAP, MAX_REVERSE_FRAME_PAYLOAD, MAX_UDP_PACKET_SIZE, PortRegistry,
     ProtoError, REVERSE_CONN_DOMAIN, ReverseFrame, ReverseUserAcl, RewindStream, SniffConfig,
@@ -460,14 +459,21 @@ async fn port_registry_acl_exclusivity_reclaim_and_preemption() {
     // Same-user preemption with cross-IP flap alerting and safe old-guard drop.
     let ip_a: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
     let ip_b: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    let notify_old = Arc::new(tokio::sync::Notify::new());
+    let (tx_old, rx_old) = tokio::sync::watch::channel(false);
     let t0 = Instant::now();
 
-    let b1 = reg.try_bind_at(&u2, 10, 27063, Some(ip_a), Some(notify_old.clone()), t0);
+    let b1 = reg.try_bind_at(&u2, 10, 27063, Some(ip_a), Some(tx_old), t0);
     assert_eq!(b1.code, BindCode::Ok);
+    // Self-preemption (same session_id) must be rejected with CodeInUse.
+    assert_eq!(
+        reg.try_bind_at(&u2, 10, 27063, Some(ip_a), None, t0 + Duration::from_secs(5))
+            .code,
+        BindCode::InUse
+    );
 
     let b2 = reg.try_bind_at(&u2, 11, 27063, Some(ip_b), None, t0 + Duration::from_secs(5));
     assert_eq!(b2.code, BindCode::Ok);
+    assert!(*rx_old.borrow(), "level-triggered preempt watch must be true");
     let event = match b2.preempted {
         Some(ev) => ev,
         None => panic!("expected preempt event"),
@@ -477,7 +483,7 @@ async fn port_registry_acl_exclusivity_reclaim_and_preemption() {
     assert_eq!(event.new_ip, Some(ip_b));
     assert_eq!(reg.user_listener_count(&u2), 1);
 
-    // Cooldown rejects rapid thrashing.
+    // Cooldown rejects rapid thrashing on the same port.
     assert_eq!(
         reg.try_bind_at(&u2, 12, 27063, Some(ip_a), None, t0 + Duration::from_secs(5))
             .code,
@@ -603,4 +609,88 @@ async fn simplesocks_header_has_no_trailing_crlf_and_preserves_payload() {
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(rest.as_slice(), b"PAYLOAD");
+}
+
+#[tokio::test]
+async fn malformed_authenticated_request_never_falls_back_and_zeroizes() {
+    let pw = "secret-tail-pw";
+    let user_hash = hash_password(pw);
+    let auth = Authenticator::from_hashes([user_hash.clone()]);
+
+    let mut raw = BytesMut::new();
+    raw.extend_from_slice(user_hash.expose_bytes());
+    raw.extend_from_slice(&CRLF);
+    raw.extend_from_slice(&[0xFE, 0x01, 127, 0, 0, 1, 0, 80, 0x0d, 0x0a]);
+
+    let (mut cli, srv) = tokio::io::duplex(1024);
+    cli.write_all(&raw).await.unwrap_or_else(|e| panic!("{e}"));
+    drop(cli);
+
+    let mut rew = RewindStream::new(srv);
+    let out = sniff_and_auth(&mut rew, &auth, &SniffConfig::default())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(out, SniffOutcome::MalformedAuthenticatedRequest);
+    assert_eq!(rew.buffered_len(), 0);
+}
+
+#[tokio::test]
+async fn address_domain_rejects_control_chars() {
+    let mut dst = BytesMut::new();
+    for bad in ["bad\rhost", "bad\nhost", "bad\0host", "bad\x7fhost"] {
+        assert!(TargetAddr::domain(bad, 443).encode(&mut dst).is_err());
+        let mut wire = vec![0x03, bad.len() as u8];
+        wire.extend_from_slice(bad.as_bytes());
+        wire.extend_from_slice(&443u16.to_be_bytes());
+        assert!(TargetAddr::decode(&wire).is_err());
+        let mut cur = std::io::Cursor::new(wire);
+        assert!(TargetAddr::read_from(&mut cur).await.is_err());
+    }
+}
+
+#[test]
+fn port_registry_multi_port_preempt_cooldown_is_per_port() {
+    let reg = PortRegistry::with_preempt_policy(Duration::from_secs(60), Duration::from_secs(10));
+    let u = hash_password("multi-port-user");
+    let ranges = parse_port_ranges(&["27061-27062".to_owned()]).unwrap_or_else(|e| panic!("{e}"));
+    reg.set_user_acl(
+        u.clone(),
+        ReverseUserAcl {
+            bind_host: "127.0.0.1".to_owned(),
+            max_listeners: 2,
+            allow_ports: ranges,
+            same_user_preempt: true,
+        },
+    );
+    let t0 = Instant::now();
+    let _a1 = reg.try_bind_at(&u, 1, 27061, None, None, t0);
+    let _b1 = reg.try_bind_at(&u, 2, 27062, None, None, t0);
+    let _a2 = reg.try_bind_at(&u, 3, 27061, None, None, t0 + Duration::from_secs(1));
+    assert_eq!(_a2.code, BindCode::Ok);
+    let _b2 = reg.try_bind_at(&u, 4, 27062, None, None, t0 + Duration::from_secs(1));
+    assert_eq!(_b2.code, BindCode::Ok);
+    assert_eq!(
+        reg.try_bind_at(&u, 5, 27061, None, None, t0 + Duration::from_secs(2))
+            .code,
+        BindCode::Limit
+    );
+}
+
+#[test]
+fn ip_quota_unlimited_fast_path_and_override() {
+    let tracker = IpQuotaTracker::new(0);
+    let u = hash_password("unlimited");
+    let ip1: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let ip2: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let g1 = tracker.try_acquire(&u, ip1);
+    let g2 = tracker.try_acquire(&u, ip2);
+    assert!(g1.is_some() && g2.is_some());
+    drop(g1);
+    drop(g2);
+
+    tracker.set_user_limit(&u, 1);
+    let _h1 = tracker
+        .try_acquire(&u, ip1)
+        .unwrap_or_else(|| panic!("first must pass"));
+    assert!(tracker.try_acquire(&u, ip2).is_none());
 }

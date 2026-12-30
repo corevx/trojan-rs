@@ -6,6 +6,7 @@ use std::time::Duration;
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
+use zeroize::Zeroize;
 
 use crate::auth::{Authenticator, HASH_LEN, UserHash, is_lower_hex_byte};
 use crate::wire::{CRLF, HEADER_PREFIX_LEN, TrojanRequest, read_trojan_tail};
@@ -78,22 +79,28 @@ impl<S> RewindStream<S> {
 
     /// Stops appending future reads to the buffer. Any unread buffered bytes
     /// (`read_pos..buf.len()`) remain available and are freed once drained.
+    /// Any already-consumed prefix (e.g., Trojan credential hash) is zeroized.
     pub fn stop_buffering(&mut self) {
         self.buffering = false;
         if self.read_pos >= self.buf.len() {
             self.release();
         } else if self.read_pos > 0 {
+            if let Some(consumed) = self.buf.get_mut(..self.read_pos) {
+                consumed.zeroize();
+            }
             self.buf.advance(self.read_pos);
             self.read_pos = 0;
             self.rewound = true;
         }
     }
 
-    /// Immediately drops the internal buffer (call only when bytes will never be replayed).
+    /// Immediately zeroizes and drops the internal buffer (call only when bytes
+    /// will never be replayed).
     pub fn release(&mut self) {
         self.buffering = false;
         self.rewound = false;
         self.read_pos = 0;
+        self.buf.zeroize();
         // Replace with empty allocation so peak capacity is returned to allocator.
         self.buf = BytesMut::new();
     }
@@ -177,6 +184,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for RewindStream<S> {
             if this.read_pos >= this.buf.len() {
                 this.rewound = false;
                 if !this.buffering {
+                    this.buf.zeroize();
                     this.buf = BytesMut::new();
                     this.read_pos = 0;
                 }
@@ -239,11 +247,21 @@ pub enum HeaderScanState {
 /// Defeats the `DEAD / HTTP/1.1` vs `GET /` timing oracle: ANY non-lowercase-hex
 /// byte in positions `0..56`, or non-`\r\n` at positions `56..58`, triggers
 /// `InvalidImmediate` on the very chunk in which it arrives (zero delay).
+/// Zeroizes captured credential hash bytes on drop.
 #[derive(Debug, Clone)]
 pub struct HeaderScanner {
     pos: usize,
     hash_buf: [u8; HASH_LEN],
     state: HeaderScanState,
+}
+
+impl Drop for HeaderScanner {
+    fn drop(&mut self) {
+        self.hash_buf.zeroize();
+        if let HeaderScanState::ValidPrefix { hash_bytes } = &mut self.state {
+            hash_bytes.zeroize();
+        }
+    }
 }
 
 impl Default for HeaderScanner {
@@ -339,7 +357,8 @@ pub enum FallbackReason {
     EarlyEof,
     /// 58-byte prefix was syntactically valid, but hash did not match any configured user.
     AuthFailed,
-    /// Tail `[Cmd][ATYP][Addr][Port BE][CRLF]` was malformed or timed out.
+    /// Deprecated: post-auth malformed tails now return
+    /// [`SniffOutcome::MalformedAuthenticatedRequest`] and are never replayed to fallback.
     MalformedTail,
 }
 
@@ -348,9 +367,14 @@ pub enum FallbackReason {
 pub enum SniffOutcome {
     /// Validated Trojan request. Unconsumed pipelined bytes remain readable from `stream`.
     Trojan { request: TrojanRequest },
-    /// Invalid or non-Trojan connection. `stream` has been rewound to byte 0 and
-    /// stopped buffering so it can be forwarded verbatim to the fallback target.
+    /// Invalid or non-Trojan connection (pre-auth only). `stream` has been rewound
+    /// to byte 0 and stopped buffering so it can be forwarded verbatim to fallback.
     Fallback { reason: FallbackReason },
+    /// The 58-byte prefix authenticated a valid user, but the tail
+    /// `[Cmd][ATYP][Addr][Port BE][CRLF]` was malformed or timed out.
+    /// `stream`'s rewind buffer has been zeroized and released; callers MUST close
+    /// the connection immediately and NEVER replay it to fallback.
+    MalformedAuthenticatedRequest,
 }
 
 /// Incrementally sniffs and authenticates a Trojan connection wrapped in `RewindStream`.
@@ -390,8 +414,10 @@ pub async fn sniff_and_auth<S: AsyncRead + AsyncWrite + Unpin>(
                     });
                 }
                 HeaderScanState::ValidPrefix { hash_bytes } => {
-                    let candidate = *hash_bytes;
-                    match auth.verify(&candidate) {
+                    let mut candidate = *hash_bytes;
+                    let verified = auth.verify(&candidate);
+                    candidate.zeroize();
+                    match verified {
                         Some(h) => break h,
                         None => {
                             stream.rewind();
@@ -435,15 +461,15 @@ pub async fn sniff_and_auth<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    // Advance stream cursor right past the 58-byte prefix while retaining buffering
-    // until the tail is fully validated (so malformed tails still fall back cleanly).
+    // Advance stream cursor right past the 58-byte prefix and zeroize/drop the
+    // prefix bytes immediately: once `auth.verify()` has succeeded, we MUST NOT
+    // rewind or replay the verified credential hash to any fallback target.
     stream.set_read_pos(HEADER_PREFIX_LEN);
+    stream.stop_buffering();
 
     let tail_res = tokio::time::timeout(cfg.tail_timeout, read_trojan_tail(stream)).await;
     match tail_res {
         Ok(Ok((command, target))) => {
-            // Retain any pipelined application bytes after the header, drop the header prefix.
-            stream.stop_buffering();
             Ok(SniffOutcome::Trojan {
                 request: TrojanRequest {
                     user_hash,
@@ -453,11 +479,8 @@ pub async fn sniff_and_auth<S: AsyncRead + AsyncWrite + Unpin>(
             })
         }
         _ => {
-            stream.rewind();
-            stream.stop_buffering();
-            Ok(SniffOutcome::Fallback {
-                reason: FallbackReason::MalformedTail,
-            })
+            stream.release();
+            Ok(SniffOutcome::MalformedAuthenticatedRequest)
         }
     }
 }

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::auth::UserHash;
@@ -25,6 +26,8 @@ struct QuotaInner {
 /// removed once its last active connection drops (`count == 0`).
 #[derive(Clone)]
 pub struct IpQuotaTracker {
+    /// Lock-free fast path when `default_limit == 0` and no per-user overrides exist.
+    unlimited: Arc<AtomicBool>,
     inner: Arc<Mutex<QuotaInner>>,
 }
 
@@ -42,6 +45,7 @@ impl IpQuotaTracker {
     /// Creates a new tracker. `default_limit == 0` means unlimited distinct IPs.
     pub fn new(default_limit: usize) -> Self {
         Self {
+            unlimited: Arc::new(AtomicBool::new(default_limit == 0)),
             inner: Arc::new(Mutex::new(QuotaInner {
                 default_limit,
                 users: HashMap::new(),
@@ -54,15 +58,26 @@ impl IpQuotaTracker {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let state = inner.users.entry(user.clone()).or_default();
         state.limit = Some(limit);
+        if limit > 0 {
+            self.unlimited.store(false, Ordering::Release);
+        }
     }
 
     /// Attempts to acquire an IP quota slot and returns a RAII guard that releases
     /// the slot deterministically on drop.
     pub fn try_acquire(&self, user: &UserHash, ip: IpAddr) -> Option<IpQuotaGuard> {
+        if self.unlimited.load(Ordering::Acquire) {
+            return Some(IpQuotaGuard {
+                tracker: None,
+                user: None,
+                ip,
+                released: true,
+            });
+        }
         if self.add_ip(user, ip) {
             Some(IpQuotaGuard {
-                tracker: self.clone(),
-                user: user.clone(),
+                tracker: Some(self.clone()),
+                user: Some(user.clone()),
                 ip,
                 released: false,
             })
@@ -137,8 +152,8 @@ impl IpQuotaTracker {
 
 /// RAII lease representing one active connection occupying a user's IP quota slot.
 pub struct IpQuotaGuard {
-    tracker: IpQuotaTracker,
-    user: UserHash,
+    tracker: Option<IpQuotaTracker>,
+    user: Option<UserHash>,
     ip: IpAddr,
     released: bool,
 }
@@ -153,7 +168,9 @@ impl IpQuotaGuard {
     pub fn release(&mut self) {
         if !self.released {
             self.released = true;
-            let _ = self.tracker.del_ip(&self.user, self.ip);
+            if let (Some(tracker), Some(user)) = (&self.tracker, &self.user) {
+                let _ = tracker.del_ip(user, self.ip);
+            }
         }
     }
 }

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 use crate::auth::UserHash;
 use crate::error::ProtoError;
@@ -363,7 +363,7 @@ struct PortOwner {
     session_id: u64,
     user: UserHash,
     client_ip: Option<IpAddr>,
-    preempt_notify: Option<Arc<Notify>>,
+    preempt_tx: Option<watch::Sender<bool>>,
 }
 
 struct PreemptHistory {
@@ -375,7 +375,8 @@ struct RegistryInner {
     acls: Vec<(UserHash, ReverseUserAcl)>,
     port_owner: HashMap<u16, PortOwner>,
     user_listeners: HashMap<UserHash, usize>,
-    preempt_history: HashMap<UserHash, PreemptHistory>,
+    /// Keyed by `(UserHash, port)` so multi-port users can reconnect separate ports independently.
+    preempt_history: HashMap<(UserHash, u16), PreemptHistory>,
     preempt_alert_window: Duration,
     preempt_cooldown: Duration,
 }
@@ -471,9 +472,9 @@ impl PortRegistry {
         session_id: u64,
         port: u16,
         client_ip: Option<IpAddr>,
-        preempt_notify: Option<Arc<Notify>>,
+        preempt_tx: Option<watch::Sender<bool>>,
     ) -> BindResult {
-        self.try_bind_at(user, session_id, port, client_ip, preempt_notify, Instant::now())
+        self.try_bind_at(user, session_id, port, client_ip, preempt_tx, Instant::now())
     }
 
     /// Like [`Self::try_bind`], with injectable `now` for deterministic tests.
@@ -483,7 +484,7 @@ impl PortRegistry {
         session_id: u64,
         port: u16,
         client_ip: Option<IpAddr>,
-        preempt_notify: Option<Arc<Notify>>,
+        preempt_tx: Option<watch::Sender<bool>>,
         now: Instant,
     ) -> BindResult {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -521,9 +522,19 @@ impl PortRegistry {
         }
 
         let mut preempted_event = None;
-        let mut notify_to_fire = None;
+        let mut preempt_tx_to_fire = None;
 
         if let Some(existing) = inner.port_owner.get(&port) {
+            if existing.session_id == session_id {
+                return BindResult {
+                    code: BindCode::InUse,
+                    port,
+                    msg: format!("port {port} is already bound by this session"),
+                    bind_host: None,
+                    guard: None,
+                    preempted: None,
+                };
+            }
             if existing.user != *user || !acl.same_user_preempt {
                 return BindResult {
                     code: BindCode::InUse,
@@ -540,8 +551,9 @@ impl PortRegistry {
                 && client_ip.is_some()
                 && existing.client_ip != client_ip;
 
+            let hist_key = (user.clone(), port);
             let mut cross_ip_flap_alert = false;
-            if let Some(hist) = inner.preempt_history.get(user) {
+            if let Some(hist) = inner.preempt_history.get(&hist_key) {
                 let elapsed = now.saturating_duration_since(hist.last_at);
                 if elapsed < inner.preempt_cooldown {
                     return BindResult {
@@ -573,9 +585,9 @@ impl PortRegistry {
             }
 
             let old_ip = existing.client_ip;
-            notify_to_fire = existing.preempt_notify.clone();
+            preempt_tx_to_fire = existing.preempt_tx.clone();
             inner.preempt_history.insert(
-                user.clone(),
+                hist_key,
                 PreemptHistory {
                     last_at: now,
                     last_ip: client_ip,
@@ -595,7 +607,7 @@ impl PortRegistry {
                     session_id,
                     user: user.clone(),
                     client_ip,
-                    preempt_notify,
+                    preempt_tx,
                 },
             );
         } else {
@@ -616,16 +628,16 @@ impl PortRegistry {
                     session_id,
                     user: user.clone(),
                     client_ip,
-                    preempt_notify,
+                    preempt_tx,
                 },
             );
             *inner.user_listeners.entry(user.clone()).or_insert(0) += 1;
         }
 
-        // Release mutex before notifying the preempted session.
+        // Release mutex before signaling the preempted session (level-triggered).
         drop(inner);
-        if let Some(notify) = notify_to_fire {
-            notify.notify_waiters();
+        if let Some(tx) = preempt_tx_to_fire {
+            let _ = tx.send(true);
         }
 
         BindResult {
