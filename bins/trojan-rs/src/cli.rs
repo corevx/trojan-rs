@@ -60,6 +60,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "ignoring unsupported Tier 3 trojan-go config sections"
         );
     }
+    for warning in cfg.warnings() {
+        tracing::warn!("{warning}");
+    }
     tracing::info!(
         run_type = ?cfg.run_type,
         version = env!("CARGO_PKG_VERSION"),

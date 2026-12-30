@@ -1,24 +1,30 @@
 use std::io;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::Rng;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
 
 use smux_shaped::{Session as SmuxSession, ShapingConfig as SmuxShapingConfig, Version as SmuxVersion};
 use transport_tls::{ClientTlsOptions, TlsClientConnector};
 use trojan_proto::{
-    BindCode, ReverseFrame, UserHash, build_reverse_header, read_frame, write_frame,
+    BindCode, ReverseFrame, UserHash, build_reverse_header, read_frame, safe_hash_prefix,
+    write_frame,
 };
 use ws_lite::{ClientConfig as WsClientConfig, connect as ws_connect};
 
 use crate::config::AppConfig;
-use crate::server::build_smux_config;
-use crate::util::{format_host_port, relay_split_bidirectional, safe_hash_prefix, wait_shutdown};
+use crate::smux_cfg::build_smux_config;
+use crate::util::{format_host_port, relay_split_bidirectional, wait_shutdown};
+
+/// Minimum healthy session uptime before resetting reconnect backoff delay.
+const HEALTHY_UPTIME_FOR_BACKOFF_RESET: Duration = Duration::from_secs(30);
 
 /// Type-erased async stream so TLS / WSS / `ws_plain` share the same reverse client logic.
 trait DynStream: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -74,6 +80,18 @@ pub async fn run_client(
         opts.verify_tls = cfg.ssl.verify;
         if !cfg.ssl.cert_pin_sha256.trim().is_empty() {
             opts.cert_pin_sha256 = Some(cfg.ssl.cert_pin_sha256.clone());
+        }
+        if !cfg.ssl.cert.trim().is_empty() {
+            opts.ca_cert_path = Some(PathBuf::from(cfg.ssl.cert.trim()));
+        }
+        if let Some(reuse) = cfg.ssl.reuse_session {
+            opts.enable_session_resumption = reuse;
+        }
+        if !opts.verify_tls && opts.cert_pin_sha256.is_none() {
+            tracing::warn!(
+                sni = %opts.sni,
+                "client TLS verification disabled without cert_pin_sha256; vulnerable to MITM"
+            );
         }
         opts.alpn = cfg
             .ssl
@@ -163,37 +181,47 @@ pub async fn run_reverse_forward_once(
     ready_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 ) -> Result<(), bool> {
     let mut ready_tx = ready_tx;
-    let tcp = match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&params.remote_addr)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            if let Some(tx) = ready_tx.take() {
-                let _ = tx.send(Err(e.to_string()));
+    let mut shut_startup = params.shutdown_rx.clone();
+
+    let tcp = tokio::select! {
+        _ = wait_shutdown(&mut shut_startup) => return Ok(()),
+        res = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&params.remote_addr)) => {
+            match res {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Err(e.to_string()));
+                    }
+                    return Err(false);
+                }
+                Err(_) => {
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Err("connect timeout".to_owned()));
+                    }
+                    return Err(false);
+                }
             }
-            return Err(false);
-        }
-        Err(_) => {
-            if let Some(tx) = ready_tx.take() {
-                let _ = tx.send(Err("connect timeout".to_owned()));
-            }
-            return Err(false);
         }
     };
     let _ = tcp.set_nodelay(true);
 
-    let mut underlay = match wrap_transport(
-        tcp,
-        params.tls_connector.as_deref(),
-        params.ws_cfg.as_deref(),
-        params.handshake_timeout,
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            if let Some(tx) = ready_tx.take() {
-                let _ = tx.send(Err(e));
+    let mut underlay = tokio::select! {
+        _ = wait_shutdown(&mut shut_startup) => return Ok(()),
+        res = wrap_transport(
+            tcp,
+            params.tls_connector.as_deref(),
+            params.ws_cfg.as_deref(),
+            params.handshake_timeout,
+        ) => {
+            match res {
+                Ok(s) => s,
+                Err(e) => {
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Err(e));
+                    }
+                    return Err(false);
+                }
             }
-            return Err(false);
         }
     };
 
@@ -237,14 +265,22 @@ pub async fn run_reverse_forward_once(
         }
     };
 
-    let mut control = match tokio::time::timeout(Duration::from_secs(30), session.accept_stream()).await {
-        Ok(Ok(s)) => s,
-        _ => {
-            if let Some(tx) = ready_tx.take() {
-                let _ = tx.send(Err("failed to accept reverse control stream".to_owned()));
-            }
+    let mut control = tokio::select! {
+        _ = wait_shutdown(&mut shut_startup) => {
             session.close().await;
-            return Err(false);
+            return Ok(());
+        }
+        res = tokio::time::timeout(Duration::from_secs(30), session.accept_stream()) => {
+            match res {
+                Ok(Ok(s)) => s,
+                _ => {
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Err("failed to accept reverse control stream".to_owned()));
+                    }
+                    session.close().await;
+                    return Err(false);
+                }
+            }
         }
     };
 
@@ -267,19 +303,30 @@ pub async fn run_reverse_forward_once(
         return Err(false);
     }
 
-    let resp = match tokio::time::timeout(Duration::from_secs(30), read_frame(&mut control)).await {
-        Ok(Ok(ReverseFrame::BindResp { code, port, msg })) => (code, port, msg),
-        _ => {
-            if let Some(tx) = ready_tx.take() {
-                let _ = tx.send(Err("failed to read BindResp".to_owned()));
-            }
+    let resp = tokio::select! {
+        _ = wait_shutdown(&mut shut_startup) => {
             session.close().await;
-            return Err(false);
+            return Ok(());
+        }
+        res = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut control)) => {
+            match res {
+                Ok(Ok(ReverseFrame::BindResp { code, port, msg })) => (code, port, msg),
+                _ => {
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Err("failed to read BindResp".to_owned()));
+                    }
+                    session.close().await;
+                    return Err(false);
+                }
+            }
         }
     };
 
     if resp.0 != BindCode::Ok {
-        let msg = format!("reverse bind rejected: code={:?} port={} msg={}", resp.0, resp.1, resp.2);
+        let msg = format!(
+            "reverse bind rejected: code={:?} port={} msg={}",
+            resp.0, resp.1, resp.2
+        );
         if let Some(tx) = ready_tx.take() {
             let _ = tx.send(Err(msg));
         }
@@ -288,7 +335,7 @@ pub async fn run_reverse_forward_once(
     }
 
     tracing::info!(
-        user = safe_hash_prefix(params.user_hash.prefix()),
+        user = %safe_hash_prefix(params.user_hash.prefix().as_bytes()),
         remote = %params.remote_addr,
         remote_port = params.remote_port,
         target = %params.target,
@@ -299,22 +346,25 @@ pub async fn run_reverse_forward_once(
         let _ = tx.send(Ok(()));
     }
 
-    let (dead_tx, mut dead_rx) = watch::channel(false);
+    let (dead_tx, dead_rx) = watch::channel(false);
     let accept_task = {
         let sess = Arc::clone(&session);
         let dtx = dead_tx.clone();
-        let shut = params.shutdown_rx.clone();
+        let mut drx = dead_rx.clone();
+        let mut shut = params.shutdown_rx.clone();
         let target = params.target.clone();
         let stream_idle = params.stream_idle;
         let sem = Arc::new(Semaphore::new(params.max_conns));
         tokio::spawn(async move {
-            let mut shut = shut;
+            let mut relay_tasks = JoinSet::new();
             loop {
+                while relay_tasks.try_join_next().is_some() {}
                 let stream = tokio::select! {
                     r = sess.accept_stream() => match r {
                         Ok(s) => s,
                         Err(_) => break,
                     },
+                    _ = wait_shutdown(&mut drx) => break,
                     _ = wait_shutdown(&mut shut) => break,
                 };
                 let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
@@ -322,26 +372,39 @@ pub async fn run_reverse_forward_once(
                     continue;
                 };
                 let tgt = target.clone();
-                let stream_shut = shut.clone();
-                tokio::spawn(async move {
+                let mut conn_dead = drx.clone();
+                let mut conn_shut = shut.clone();
+                relay_tasks.spawn(async move {
                     let _permit = permit;
-                    let Ok(Ok(outbound)) =
-                        tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&tgt)).await
-                    else {
-                        return;
+                    let outbound = tokio::select! {
+                        res = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            TcpStream::connect(&tgt),
+                        ) => match res {
+                            Ok(Ok(s)) => s,
+                            _ => return,
+                        },
+                        _ = wait_shutdown(&mut conn_dead) => return,
+                        _ = wait_shutdown(&mut conn_shut) => return,
                     };
                     let _ = outbound.set_nodelay(true);
                     let (sr, sw) = stream.into_split();
                     let (or, ow) = outbound.into_split();
-                    let _ = relay_split_bidirectional(sr, sw, or, ow, stream_idle, stream_shut).await;
+                    let _ = relay_split_bidirectional(sr, sw, or, ow, stream_idle, conn_dead).await;
                 });
             }
             let _ = dtx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while relay_tasks.join_next().await.is_some() {}
+            })
+            .await;
+            relay_tasks.shutdown().await;
         })
     };
 
-    let (mut ctrl_r, mut ctrl_w) = tokio::io::split(&mut control);
-    let mut shut_ping = params.shutdown_rx.clone();
+    let (mut ctrl_r, mut ctrl_w) = control.into_split();
+    let mut shut_ctrl = params.shutdown_rx.clone();
+    let mut dead_ctrl = dead_rx;
     let ping_interval = if params.idle_timeout_secs > 0 {
         Duration::from_secs((params.idle_timeout_secs / 3).max(1))
     } else {
@@ -349,63 +412,74 @@ pub async fn run_reverse_forward_once(
     };
     let jitter = params.shaping.keepalive_jitter;
     let remote_port = params.remote_port;
+    let mut nonce: u64 = 1;
+    let mut got_shutdown = false;
+    let ping_sleep = tokio::time::sleep(jitter_duration(ping_interval, jitter));
+    tokio::pin!(ping_sleep);
 
-    let ping_task = async {
-        let mut nonce: u64 = 1;
-        loop {
-            let delay = jitter_duration(ping_interval, jitter);
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {
-                    let res = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        async {
-                            write_frame(&mut ctrl_w, &ReverseFrame::Ping { nonce }).await?;
-                            ctrl_w.flush().await?;
-                            Ok::<(), trojan_proto::ProtoError>(())
-                        },
-                    ).await;
-                    if !matches!(res, Ok(Ok(()))) {
-                        break;
-                    }
-                    nonce = nonce.wrapping_add(1);
-                }
-                _ = wait_shutdown(&mut dead_rx) => break,
-                _ = wait_shutdown(&mut shut_ping) => {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(3),
-                        async {
-                            let _ = write_frame(&mut ctrl_w, &ReverseFrame::UnbindReq { port: remote_port }).await;
-                            let _ = ctrl_w.flush().await;
-                        },
-                    ).await;
+    loop {
+        tokio::select! {
+            _ = &mut ping_sleep => {
+                let res = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    async {
+                        write_frame(&mut ctrl_w, &ReverseFrame::Ping { nonce }).await?;
+                        ctrl_w.flush().await?;
+                        Ok::<(), trojan_proto::ProtoError>(())
+                    },
+                ).await;
+                if !matches!(res, Ok(Ok(()))) {
                     break;
                 }
+                nonce = nonce.wrapping_add(1);
+                ping_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + jitter_duration(ping_interval, jitter));
             }
-        }
-    };
-
-    let mut shut_drain = params.shutdown_rx.clone();
-    let drain_task = async {
-        loop {
-            tokio::select! {
-                res = read_frame(&mut ctrl_r) => {
-                    if res.is_err() {
-                        break;
+            frame_res = read_frame(&mut ctrl_r) => {
+                match frame_res {
+                    Ok(ReverseFrame::Ping { nonce: n }) => {
+                        let res = tokio::time::timeout(Duration::from_secs(5), async {
+                            write_frame(&mut ctrl_w, &ReverseFrame::Pong { nonce: n }).await?;
+                            ctrl_w.flush().await?;
+                            Ok::<(), trojan_proto::ProtoError>(())
+                        }).await;
+                        if !matches!(res, Ok(Ok(()))) {
+                            break;
+                        }
                     }
+                    Ok(ReverseFrame::Pong { .. }) => {}
+                    Ok(other) => {
+                        tracing::debug!(frame = ?other, "ignoring unexpected server reverse frame");
+                    }
+                    Err(_) => break,
                 }
-                _ = wait_shutdown(&mut shut_drain) => break,
+            }
+            _ = wait_shutdown(&mut dead_ctrl) => break,
+            _ = wait_shutdown(&mut shut_ctrl) => {
+                got_shutdown = true;
+                break;
             }
         }
-    };
-
-    tokio::select! {
-        _ = ping_task => {},
-        _ = drain_task => {},
     }
 
+    // Send UnbindReq cleanly after breaking on shutdown (never raced against drain_task).
+    if got_shutdown {
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            let _ = write_frame(
+                &mut ctrl_w,
+                &ReverseFrame::UnbindReq { port: remote_port },
+            )
+            .await;
+            let _ = ctrl_w.flush().await;
+        })
+        .await;
+    }
+
+    // Signal accept_task AND close the smux session BEFORE awaiting accept_task to prevent deadlock.
     let _ = dead_tx.send(true);
-    let _ = accept_task.await;
     session.close().await;
+    let _ = accept_task.await;
     Ok(())
 }
 
@@ -418,12 +492,27 @@ async fn run_reverse_forward_loop(params: ReverseForwardParams) {
         if *shutdown.borrow() {
             return;
         }
+        let started = Instant::now();
         match run_reverse_forward_once(&params, None).await {
             Ok(()) => {
                 if *shutdown.borrow() {
                     return;
                 }
-                delay = Duration::from_secs(1);
+                if started.elapsed() >= HEALTHY_UPTIME_FOR_BACKOFF_RESET {
+                    delay = Duration::from_secs(1);
+                }
+                let jitter = Duration::from_millis(rand::rng().random_range(0..=500));
+                let sleep_dur = (delay + jitter).min(max_delay);
+                tracing::warn!(
+                    remote_port = params.remote_port,
+                    retry_in_ms = sleep_dur.as_millis() as u64,
+                    "reverse forward closed; reconnecting with backoff"
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                    _ = wait_shutdown(&mut shutdown) => return,
+                }
+                delay = (delay * 2).min(max_delay);
             }
             Err(true) => {
                 tracing::error!(

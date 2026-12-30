@@ -924,3 +924,213 @@ async fn mux_simplesocks_no_crlf_and_inner_1byte_probes() -> TestResult {
     echo_task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn cascade_rejects_forward_proxy_and_post_auth_malformed_tail_never_falls_back() -> TestResult {
+    let dir = TempDir::new()?;
+    let (cert, key, pin) = gen_self_signed_cert(dir.path(), "localhost")?;
+    let (echo_addr, echo_task) = spawn_echo_server().await?;
+    let fb_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fb_addr = fb_listener.local_addr()?;
+    let fb_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fb_hits_srv = Arc::clone(&fb_hits);
+    let fb_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = fb_listener.accept().await else {
+                break;
+            };
+            fb_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf).await;
+            let _ = s.shutdown().await;
+        }
+    });
+
+    let pw = "cascade-secret-pw";
+    let mut cfg = base_server_cfg(cert, key, pw).await?;
+    cfg.run_type = RunType::Cascade;
+    cfg.ssl.fallback_addr = fb_addr.ip().to_string();
+    cfg.ssl.fallback_port = fb_addr.port();
+    cfg.reverse.enabled = true;
+    cfg.reverse.users = vec![ReverseUserConfig {
+        password: SecretField::from(pw),
+        allow_ports: vec![pick_free_port().await?.to_string()],
+        max_listeners: 1,
+        ..Default::default()
+    }];
+    let (srv, _tx) = start_with_shutdown(cfg).await?;
+    let tls_addr = srv.tls_addr.ok_or("missing tls_addr")?;
+    let tls_conn = make_tls_connector("localhost", false, Some(pin))?;
+    let user_hash = UserHash::from_password(pw);
+
+    // 1. Connect command MUST be rejected in Cascade reverse-only mode.
+    let mut s1 = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    let hdr = build_request_header(
+        &user_hash,
+        Command::Connect,
+        &TargetAddr::from_ip_port(echo_addr.ip(), echo_addr.port()),
+    )?;
+    s1.write_all(&hdr).await?;
+    s1.write_all(b"should-not-echo").await?;
+    s1.flush().await?;
+    let mut out = Vec::new();
+    match s1.read_to_end(&mut out).await {
+        Ok(_) => assert!(out.is_empty(), "cascade must reject Connect"),
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+    }
+
+    // 2. Post-auth malformed tail MUST NOT reach fallback server!
+    let mut s2 = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    s2.write_all(user_hash.expose_bytes()).await?;
+    s2.write_all(&[0x0d, 0x0a, 0xFE, 0x01, 127, 0, 0, 1, 0, 80, 0x0d, 0x0a])
+        .await?;
+    s2.flush().await?;
+    let mut out2 = Vec::new();
+    match s2.read_to_end(&mut out2).await {
+        Ok(_) => assert!(out2.is_empty()),
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+    }
+    assert_eq!(
+        fb_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "verified credential hash MUST NEVER be replayed to fallback"
+    );
+
+    srv.shutdown_and_wait().await;
+    fb_task.abort();
+    echo_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn egress_block_private_blocks_loopback_when_enabled() -> TestResult {
+    let dir = TempDir::new()?;
+    let (cert, key, pin) = gen_self_signed_cert(dir.path(), "localhost")?;
+    let (echo_addr, echo_task) = spawn_echo_server().await?;
+    let mut cfg = base_server_cfg(cert, key, "egress-pw").await?;
+    cfg.egress_block_private = true;
+    let (srv, _tx) = start_with_shutdown(cfg).await?;
+    let tls_addr = srv.tls_addr.ok_or("missing tls_addr")?;
+    let tls_conn = make_tls_connector("localhost", false, Some(pin))?;
+    let user_hash = UserHash::from_password("egress-pw");
+
+    let mut s = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    let hdr = build_request_header(
+        &user_hash,
+        Command::Connect,
+        &TargetAddr::from_ip_port(echo_addr.ip(), echo_addr.port()),
+    )?;
+    s.write_all(&hdr).await?;
+    s.write_all(b"blocked").await?;
+    s.flush().await?;
+    let mut out = Vec::new();
+    match s.read_to_end(&mut out).await {
+        Ok(_) => assert!(out.is_empty(), "egress_block_private must block 127.0.0.1"),
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+    }
+
+    srv.shutdown_and_wait().await;
+    echo_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn dual_stack_localhost_connect_and_udp_idle_timeout() -> TestResult {
+    let dir = TempDir::new()?;
+    let (cert, key, pin) = gen_self_signed_cert(dir.path(), "localhost")?;
+    let (echo_addr, echo_task) = spawn_echo_server().await?;
+    let mut cfg = base_server_cfg(cert, key, "ds-pw").await?;
+    cfg.udp_idle_timeout_secs = 1;
+    let (srv, _tx) = start_with_shutdown(cfg).await?;
+    let tls_addr = srv.tls_addr.ok_or("missing tls_addr")?;
+    let tls_conn = make_tls_connector("localhost", false, Some(pin))?;
+    let user_hash = UserHash::from_password("ds-pw");
+
+    // Domain `localhost` may resolve `[::1]` before `127.0.0.1`; Connect must fall back cleanly.
+    let mut s = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    let hdr = build_request_header(
+        &user_hash,
+        Command::Connect,
+        &TargetAddr::domain("localhost", echo_addr.port()),
+    )?;
+    s.write_all(&hdr).await?;
+    s.flush().await?;
+    verify_echo(&mut s, b"dual-stack-ok").await?;
+    drop(s);
+
+    // Idle UDP Associate session must close automatically after udp_idle_timeout_secs (1s).
+    let mut u = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    let udp_hdr = build_udp_associate_header(&user_hash)?;
+    u.write_all(&udp_hdr).await?;
+    u.flush().await?;
+    let mut tail = [0u8; 16];
+    let res = tokio::time::timeout(Duration::from_secs(4), u.read(&mut tail)).await?;
+    match res {
+        Ok(n) => assert_eq!(n, 0),
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+    }
+
+    srv.shutdown_and_wait().await;
+    echo_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_shutdown_sends_unbind_and_releases_port() -> TestResult {
+    let dir = TempDir::new()?;
+    let (cert, key, pin) = gen_self_signed_cert(dir.path(), "localhost")?;
+    let (echo_addr, echo_task) = spawn_echo_server().await?;
+    let rev_port = pick_free_port().await?;
+    let pw = "cli-shut-pw";
+
+    let mut cfg = base_server_cfg(cert, key, pw).await?;
+    cfg.reverse.enabled = true;
+    cfg.reverse.users = vec![ReverseUserConfig {
+        password: SecretField::from(pw),
+        allow_ports: vec![rev_port.to_string()],
+        max_listeners: 1,
+        ..Default::default()
+    }];
+    let (srv, _tx) = start_with_shutdown(cfg).await?;
+    let tls_addr = srv.tls_addr.ok_or("missing tls_addr")?;
+    let tls_conn = Arc::new(make_tls_connector("localhost", false, Some(pin))?);
+
+    let (cli_shut_tx, cli_shut_rx) = watch::channel(false);
+    let params = ReverseForwardParams {
+        remote_addr: tls_addr.to_string(),
+        remote_port: rev_port,
+        target: echo_addr.to_string(),
+        user_hash: Arc::new(UserHash::from_password(pw)),
+        tls_connector: Some(tls_conn),
+        ws_cfg: None,
+        use_v2: false,
+        idle_timeout_secs: 15,
+        stream_buffer: 262_144,
+        stream_idle: Some(Duration::from_secs(10)),
+        max_conns: 16,
+        handshake_timeout: Duration::from_secs(5),
+        shaping: SmuxShaping::default(),
+        shutdown_rx: cli_shut_rx,
+    };
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let cli_task = tokio::spawn(async move { run_reverse_forward_once(&params, Some(ready_tx)).await });
+    ready_rx.await??;
+    assert!(srv.registry.is_port_bound(rev_port));
+
+    let _ = cli_shut_tx.send(true);
+    let cli_res = tokio::time::timeout(Duration::from_secs(5), cli_task).await??;
+    assert!(cli_res.is_ok());
+
+    // Server must release port promptly after client shutdown/UnbindReq.
+    for _ in 0..40 {
+        if !srv.registry.is_port_bound(rev_port) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!srv.registry.is_port_bound(rev_port));
+
+    srv.shutdown_and_wait().await;
+    echo_task.abort();
+    Ok(())
+}

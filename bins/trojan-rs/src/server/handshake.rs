@@ -1,0 +1,320 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::BytesMut;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::Instant;
+use tokio_rustls::TlsAcceptor;
+
+use smux_shaped::Version as SmuxVersion;
+use transport_tls::{
+    InnerDemux, OuterDemux, PrefixedStream, accept_tls_or_fallback_deadline, demux_http_or_trojan,
+    relay_half_close,
+};
+use trojan_proto::{
+    Command, RewindStream, SniffConfig, SniffOutcome, safe_hash_prefix, sniff_and_auth,
+};
+use ws_lite::{ServerHandshakeOutcome, accept_with_preread};
+
+use super::ServerState;
+use super::proxy::{handle_connect, handle_mux_session, handle_udp_associate};
+use super::reverse::handle_reverse_session;
+use crate::util::wait_shutdown;
+
+const PLAIN_HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) async fn handle_tls_conn(
+    stream: TcpStream,
+    peer: SocketAddr,
+    acceptor: TlsAcceptor,
+    permit: OwnedSemaphorePermit,
+    state: Arc<ServerState>,
+) {
+    let deadline = Instant::now() + state.handshake_timeout;
+    let mut shut_rx = state.shutdown_rx.clone();
+
+    let outer = tokio::select! {
+        _ = wait_shutdown(&mut shut_rx) => return,
+        res = accept_tls_or_fallback_deadline(stream, &acceptor, deadline) => {
+            match res {
+                Ok(o) => o,
+                Err(err) => {
+                    tracing::debug!(peer = %peer, error = %err, "tls handshake failed");
+                    return;
+                }
+            }
+        }
+    };
+
+    match outer {
+        OuterDemux::Eof => {}
+        OuterDemux::NonTls(prefixed) => {
+            drop(permit);
+            handle_fallback(prefixed, peer, &state).await;
+        }
+        OuterDemux::Tls(tls_stream) => {
+            let inner_timeout = state
+                .sniff_cfg
+                .sniff_window
+                .min(deadline.saturating_duration_since(Instant::now()));
+            let inner = tokio::select! {
+                _ = wait_shutdown(&mut shut_rx) => return,
+                res = demux_http_or_trojan(*tls_stream, inner_timeout) => {
+                    match res {
+                        Ok(i) => i,
+                        Err(err) => {
+                            tracing::debug!(peer = %peer, error = %err, "inner demux failed");
+                            return;
+                        }
+                    }
+                }
+            };
+            match inner {
+                InnerDemux::Eof => {}
+                InnerDemux::EmptyTimeout { stream } => {
+                    // Hand silent TLS preconnects to fallback rather than hard-closing.
+                    drop(permit);
+                    handle_fallback(stream, peer, &state).await;
+                }
+                InnerDemux::Http { prefix, stream } => {
+                    if state.ws_enabled {
+                        let ws_res = tokio::select! {
+                            _ = wait_shutdown(&mut shut_rx) => return,
+                            r = tokio::time::timeout_at(
+                                deadline,
+                                accept_with_preread(stream, &prefix, &state.ws_cfg),
+                            ) => r,
+                        };
+                        match ws_res {
+                            Ok(Ok(ServerHandshakeOutcome::Accepted(ws))) => {
+                                handle_trojan_transport(
+                                    RewindStream::new(ws),
+                                    peer,
+                                    permit,
+                                    deadline,
+                                    state,
+                                )
+                                .await;
+                            }
+                            Ok(Ok(ServerHandshakeOutcome::Rejected {
+                                stream, preread, ..
+                            })) => {
+                                drop(permit);
+                                let prefixed = PrefixedStream::new(preread.to_vec(), stream);
+                                handle_fallback(prefixed, peer, &state).await;
+                            }
+                            Ok(Ok(ServerHandshakeOutcome::BadRequest(err))) => {
+                                tracing::debug!(peer = %peer, error = %err, "bad ws upgrade");
+                            }
+                            Ok(Err(err)) => {
+                                tracing::debug!(peer = %peer, error = %err, "ws upgrade io error");
+                            }
+                            Err(_) => {
+                                tracing::debug!(peer = %peer, "ws upgrade timed out");
+                            }
+                        }
+                    } else {
+                        drop(permit);
+                        let prefixed = PrefixedStream::new(prefix, stream);
+                        handle_fallback(prefixed, peer, &state).await;
+                    }
+                }
+                InnerDemux::Trojan { prefix, stream } => {
+                    let rew = RewindStream::from_prefixed(stream, BytesMut::from(prefix.as_slice()));
+                    handle_trojan_transport(rew, peer, permit, deadline, state).await;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn handle_plain_ws_conn(
+    stream: TcpStream,
+    peer: SocketAddr,
+    permit: OwnedSemaphorePermit,
+    state: Arc<ServerState>,
+) {
+    let deadline = Instant::now() + state.handshake_timeout;
+    let mut shut_rx = state.shutdown_rx.clone();
+
+    let ws_res = tokio::select! {
+        _ = wait_shutdown(&mut shut_rx) => return,
+        r = tokio::time::timeout_at(
+            deadline,
+            accept_with_preread(stream, &[], &state.ws_cfg),
+        ) => r,
+    };
+
+    match ws_res {
+        Ok(Ok(ServerHandshakeOutcome::Accepted(ws))) => {
+            handle_trojan_transport(RewindStream::new(ws), peer, permit, deadline, state).await;
+        }
+        Ok(Ok(ServerHandshakeOutcome::Rejected {
+            stream, preread, ..
+        })) => {
+            drop(permit);
+            let prefixed = PrefixedStream::new(preread.to_vec(), stream);
+            handle_fallback(prefixed, peer, &state).await;
+        }
+        Ok(Ok(ServerHandshakeOutcome::BadRequest(err))) => {
+            tracing::debug!(peer = %peer, error = %err, "ws_plain bad request");
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(peer = %peer, error = %err, "ws_plain handshake error");
+        }
+        Err(_) => {
+            tracing::debug!(peer = %peer, "ws_plain handshake timed out");
+        }
+    }
+}
+
+async fn handle_trojan_transport<S>(
+    mut stream: RewindStream<S>,
+    peer: SocketAddr,
+    permit: OwnedSemaphorePermit,
+    deadline: Instant,
+    state: Arc<ServerState>,
+) where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let sniff_cfg = SniffConfig {
+        sniff_window: state.sniff_cfg.sniff_window.min(remaining),
+        tail_timeout: state.sniff_cfg.tail_timeout.min(remaining),
+    };
+    let mut shut_rx = state.shutdown_rx.clone();
+    let outcome = tokio::select! {
+        _ = wait_shutdown(&mut shut_rx) => return,
+        res = sniff_and_auth(&mut stream, &state.auth, &sniff_cfg) => {
+            match res {
+                Ok(o) => o,
+                Err(err) => {
+                    tracing::debug!(peer = %peer, error = %err, "trojan sniff error");
+                    return;
+                }
+            }
+        }
+    };
+    drop(permit);
+
+    match outcome {
+        SniffOutcome::Fallback { reason } => {
+            tracing::debug!(peer = %peer, reason = ?reason, "falling back non-trojan connection");
+            handle_fallback(stream, peer, &state).await;
+        }
+        SniffOutcome::MalformedAuthenticatedRequest => {
+            // Never rewind/replay a verified credential hash to fallback!
+            tracing::debug!(peer = %peer, "closing malformed authenticated trojan request");
+            stream.release();
+        }
+        SniffOutcome::Trojan { request } => {
+            let hash_prefix = safe_hash_prefix(request.user_hash.prefix().as_bytes());
+            let Ok(_active_permit) = Arc::clone(&state.active_conn_sem).try_acquire_owned() else {
+                tracing::warn!(peer = %peer, user = %hash_prefix, "max active connections reached");
+                return;
+            };
+            let _quota = state.ip_quota.try_acquire(&request.user_hash, peer.ip());
+            if _quota.is_none() {
+                tracing::warn!(peer = %peer, user = %hash_prefix, "IP quota exceeded");
+                return;
+            }
+            tracing::debug!(
+                peer = %peer,
+                user = %hash_prefix,
+                cmd = ?request.command,
+                "trojan request authenticated"
+            );
+
+            match request.command {
+                Command::Connect => {
+                    if request.is_mux_conn() {
+                        if state.reverse_only {
+                            tracing::warn!(peer = %peer, user = %hash_prefix, "mux rejected in cascade reverse-only mode");
+                            return;
+                        }
+                        handle_mux_session(stream, peer, request, state).await;
+                    } else {
+                        if state.reverse_only {
+                            tracing::warn!(peer = %peer, user = %hash_prefix, "connect rejected in cascade reverse-only mode");
+                            return;
+                        }
+                        handle_connect(stream, peer, request, state).await;
+                    }
+                }
+                Command::Mux => {
+                    if state.reverse_only {
+                        tracing::warn!(peer = %peer, user = %hash_prefix, "mux rejected in cascade reverse-only mode");
+                        return;
+                    }
+                    handle_mux_session(stream, peer, request, state).await;
+                }
+                Command::UdpAssociate => {
+                    if state.reverse_only {
+                        tracing::warn!(peer = %peer, user = %hash_prefix, "udp rejected in cascade reverse-only mode");
+                        return;
+                    }
+                    handle_udp_associate(stream, peer, request, state).await;
+                }
+                Command::Reverse => {
+                    if state.reverse_enabled {
+                        handle_reverse_session(stream, peer, request, SmuxVersion::V1, state).await;
+                    } else {
+                        tracing::warn!(peer = %peer, user = %hash_prefix, "reverse disabled; rejecting");
+                    }
+                }
+                Command::ReverseV2 => {
+                    if state.reverse_enabled {
+                        handle_reverse_session(stream, peer, request, SmuxVersion::V2, state).await;
+                    } else {
+                        tracing::warn!(peer = %peer, user = %hash_prefix, "reverse disabled; rejecting v2");
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn handle_fallback<S>(mut client: S, peer: SocketAddr, state: &ServerState)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Ok(_fb_permit) = Arc::clone(&state.fallback_sem).try_acquire_owned() else {
+        tracing::warn!(peer = %peer, "fallback concurrency limit reached; dropping connection");
+        return;
+    };
+    let mut shut_rx = state.shutdown_rx.clone();
+    if let Some(ref target) = state.fallback_target {
+        let connect_res = tokio::select! {
+            _ = wait_shutdown(&mut shut_rx) => return,
+            r = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target)) => r,
+        };
+        match connect_res {
+            Ok(Ok(mut upstream)) => {
+                let _ = upstream.set_nodelay(true);
+                let _ = tokio::select! {
+                    _ = wait_shutdown(&mut shut_rx) => Ok((0, 0)),
+                    r = relay_half_close(&mut client, &mut upstream, FALLBACK_IDLE_TIMEOUT) => r,
+                };
+                return;
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(peer = %peer, target = %target, error = %err, "fallback connect failed");
+            }
+            Err(_) => {
+                tracing::debug!(peer = %peer, target = %target, "fallback connect timed out");
+            }
+        }
+    }
+    if !state.plain_http_response.is_empty() {
+        let _ = tokio::time::timeout(PLAIN_HTTP_WRITE_TIMEOUT, async {
+            let _ = client.write_all(&state.plain_http_response).await;
+            let _ = client.flush().await;
+            let _ = client.shutdown().await;
+        })
+        .await;
+    }
+}

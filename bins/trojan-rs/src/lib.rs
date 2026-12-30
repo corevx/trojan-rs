@@ -6,4 +6,5 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod server;
+pub mod smux_cfg;
 pub mod util;

@@ -111,9 +111,27 @@ pub struct AppConfig {
     #[serde(alias = "max-fallback-concurrency", alias = "max_fallback_concurrency")]
     pub max_fallback_concurrency: usize,
 
+    /// Global max concurrent active post-auth connections on server.
+    #[serde(alias = "max-active-connections", alias = "max_active_connections")]
+    pub max_active_connections: usize,
+
     /// Hard timeout (seconds) for TLS/WS/Trojan handshake.
     #[serde(alias = "handshake-timeout-secs", alias = "handshake_timeout_secs")]
     pub handshake_timeout_secs: u64,
+
+    /// Shared activity idle timeout (seconds) for TCP Connect and Mux streams (0 = disabled).
+    #[serde(alias = "connect-idle-timeout-secs", alias = "connect_idle_timeout_secs")]
+    pub connect_idle_timeout_secs: u64,
+
+    /// Shared activity idle timeout (seconds) for UDP Associate sessions (0 = disabled).
+    #[serde(alias = "udp-idle-timeout-secs", alias = "udp_idle_timeout_secs")]
+    pub udp_idle_timeout_secs: u64,
+
+    /// Opt-in egress SSRF guard: block outbound Connect/Mux/UDP dials to loopback,
+    /// RFC1918 private, link-local/metadata, CGNAT, multicast, and unspecified ranges.
+    /// Defaults to `false` for full `trojan-go` server compatibility.
+    #[serde(alias = "egress-block-private", alias = "egress_block_private")]
+    pub egress_block_private: bool,
 
     /// Optional global per-user distinct IP limit (0 = unlimited, matching trojan-go default).
     #[serde(alias = "ip-limit", alias = "ip_limit")]
@@ -144,7 +162,11 @@ impl Default for AppConfig {
             log_level: None,
             max_handshake_concurrency: 256,
             max_fallback_concurrency: 256,
+            max_active_connections: 4096,
             handshake_timeout_secs: 30,
+            connect_idle_timeout_secs: 300,
+            udp_idle_timeout_secs: 60,
+            egress_block_private: false,
             ip_limit: 0,
             ssl: SslConfig::default(),
             websocket: WebsocketConfig::default(),
@@ -576,6 +598,9 @@ impl AppConfig {
         if self.max_fallback_concurrency == 0 {
             self.max_fallback_concurrency = 256;
         }
+        if self.max_active_connections == 0 {
+            self.max_active_connections = 4096;
+        }
         if self.handshake_timeout_secs == 0 {
             self.handshake_timeout_secs = 30;
         }
@@ -583,14 +608,55 @@ impl AppConfig {
 
     /// Validate critical configuration constraints before startup.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.shaping.frame_min > 0 && self.shaping.frame_max < self.shaping.frame_min {
+        let has_min = self.shaping.frame_min > 0;
+        let has_max = self.shaping.frame_max > 0;
+        if has_min != has_max {
             return Err(ConfigError::Invalid(
-                "shaping.frame_max must be >= shaping.frame_min".to_string(),
+                "shaping.frame_min and shaping.frame_max must both be set or both be 0".to_string(),
             ));
+        }
+        if has_min {
+            if self.shaping.frame_max < self.shaping.frame_min {
+                return Err(ConfigError::Invalid(
+                    "shaping.frame_max must be >= shaping.frame_min".to_string(),
+                ));
+            }
+            if self.shaping.frame_min > usize::from(u16::MAX)
+                || self.shaping.frame_max > usize::from(u16::MAX)
+            {
+                return Err(ConfigError::Invalid(
+                    "shaping.frame_min and shaping.frame_max must be <= 65535".to_string(),
+                ));
+            }
         }
         if !(0.0..1.0).contains(&self.shaping.keepalive_jitter) {
             return Err(ConfigError::Invalid(
                 "shaping.keepalive_jitter must be in [0.0, 1.0)".to_string(),
+            ));
+        }
+        if self.reverse.stream_buffer > i32::MAX as usize {
+            return Err(ConfigError::Invalid(
+                "reverse.stream_buffer must be <= i32::MAX".to_string(),
+            ));
+        }
+        if !matches!(
+            self.ssl.min_tls_version.as_str(),
+            "" | "1.2" | "tls1.2" | "TLS1.2" | "1.3" | "tls1.3" | "TLS1.3"
+        ) {
+            return Err(ConfigError::Invalid(format!(
+                "unsupported ssl.min_tls_version: {}",
+                self.ssl.min_tls_version
+            )));
+        }
+        if !self.ssl.cert_pin_sha256.trim().is_empty() {
+            transport_tls::normalize_cert_pin(&self.ssl.cert_pin_sha256)
+                .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        }
+        if (self.websocket.enabled || self.websocket.plain || self.websocket.plain_port > 0)
+            && !self.websocket.normalized_path().starts_with('/')
+        {
+            return Err(ConfigError::Invalid(
+                "websocket.path must start with '/'".to_string(),
             ));
         }
 
@@ -598,6 +664,16 @@ impl AppConfig {
             RunType::Server | RunType::Cascade => {
                 if self.local_port == 0 {
                     return Err(ConfigError::Invalid("local_port must be 1..=65535".to_string()));
+                }
+                let _ = self.listen_addr()?;
+                let _ = self.plain_ws_listen_addr()?;
+                if self.reverse.enabled || self.run_type == RunType::Cascade {
+                    let _: IpAddr = self.reverse.default_bind_host.parse().map_err(|_| {
+                        ConfigError::Invalid(format!(
+                            "invalid reverse.default_bind_host IP: {}",
+                            self.reverse.default_bind_host
+                        ))
+                    })?;
                 }
                 let primary_is_plain_ws = self.websocket.plain && self.websocket.plain_port == 0;
                 if !primary_is_plain_ws && (self.ssl.cert.is_empty() || self.ssl.key.is_empty()) {
@@ -616,13 +692,29 @@ impl AppConfig {
                         "cascade mode requires at least one entry in reverse.users".to_string(),
                     ));
                 }
+                let mut seen_hashes = std::collections::HashSet::new();
                 for u in &self.reverse.users {
                     if u.password.is_empty() {
                         return Err(ConfigError::Invalid(
                             "reverse user password must not be empty".to_string(),
                         ));
                     }
-                    let _ = parse_port_ranges(&u.allow_ports)?;
+                    let h = trojan_proto::UserHash::from_password(u.password.expose());
+                    if !seen_hashes.insert(h) {
+                        return Err(ConfigError::Invalid(
+                            "duplicate password detected in reverse.users".to_string(),
+                        ));
+                    }
+                    if !u.bind_host.is_empty() {
+                        let _: IpAddr = u.bind_host.parse().map_err(|_| {
+                            ConfigError::Invalid(format!(
+                                "invalid reverse user bind_host IP: {}",
+                                u.bind_host
+                            ))
+                        })?;
+                    }
+                    let _ = trojan_proto::parse_port_ranges(&u.allow_ports)
+                        .map_err(|e| ConfigError::Invalid(e.to_string()))?;
                 }
             }
             RunType::Client => {
@@ -642,14 +734,9 @@ impl AppConfig {
                             .to_string(),
                     ));
                 }
-                if self.websocket.plain && !self.websocket.normalized_path().starts_with('/') {
+                if !self.reverse.enabled || self.reverse.forwards.is_empty() {
                     return Err(ConfigError::Invalid(
-                        "websocket.path must start with '/'".to_string(),
-                    ));
-                }
-                if self.reverse.enabled && self.reverse.forwards.is_empty() {
-                    return Err(ConfigError::Invalid(
-                        "reverse.enabled in client mode requires at least one entry in reverse.forwards"
+                        "client mode requires reverse.enabled=true and at least one entry in reverse.forwards"
                             .to_string(),
                     ));
                 }
@@ -668,6 +755,49 @@ impl AppConfig {
             }
         }
         Ok(())
+    }
+
+    /// Returns non-fatal configuration warnings (privileged ports, unsupported fields, insecure TLS).
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.ssl.key_password.is_empty() {
+            out.push("ssl.key_password is not supported; use an unencrypted PEM private key".to_string());
+        }
+        if !self.ssl.fingerprint.is_empty() {
+            out.push("ssl.fingerprint is parsed for compat but ignored by rustls".to_string());
+        }
+        if self.transport_plugin.enabled
+            && !self
+                .transport_plugin
+                .plugin_type
+                .eq_ignore_ascii_case("plaintext")
+        {
+            out.push(format!(
+                "transport_plugin type '{}' is not supported and will be ignored",
+                self.transport_plugin.plugin_type
+            ));
+        }
+        if self.run_type == RunType::Client
+            && !self.websocket.plain
+            && !self.ssl.verify
+            && self.ssl.cert_pin_sha256.trim().is_empty()
+        {
+            out.push(
+                "client TLS has ssl.verify=false and no cert_pin_sha256; vulnerable to MITM"
+                    .to_string(),
+            );
+        }
+        for u in &self.reverse.users {
+            if let Ok(ranges) = trojan_proto::parse_port_ranges(&u.allow_ports)
+                && ranges.iter().any(|r| r.min < 1024)
+            {
+                out.push(
+                    "reverse user allow_ports contains privileged port(s) < 1024 which are always rejected at runtime"
+                        .to_string(),
+                );
+            }
+        }
+        out
     }
 
     pub fn listen_addr(&self) -> Result<SocketAddr, ConfigError> {
@@ -718,11 +848,7 @@ impl AppConfig {
         } else {
             return None;
         };
-        if host.contains(':') && !host.starts_with('[') {
-            Some(format!("[{host}]:{port}"))
-        } else {
-            Some(format!("{host}:{port}"))
-        }
+        Some(crate::util::format_host_port(host, port))
     }
 
     /// Effective plain HTTP response bytes (loaded from `ssl.plain_http_response` file if set).
@@ -787,41 +913,11 @@ fn collect_ignored_sections<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<Stri
     found
 }
 
-/// Parse allow-ports entries (`"27061-27099"` or `"27061"`).
+/// Parse allow-ports entries using `trojan-proto`'s single source of truth.
 pub fn parse_port_ranges(entries: &[String]) -> Result<Vec<(u16, u16)>, ConfigError> {
-    let mut ranges = Vec::with_capacity(entries.len());
-    for raw in entries {
-        let entry = raw.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        let (min_p, max_p) = if let Some((a, b)) = entry.split_once('-') {
-            let min_p = parse_port(a)?;
-            let max_p = parse_port(b)?;
-            if min_p > max_p {
-                return Err(ConfigError::Invalid(format!(
-                    "invalid reverse allow-ports range {entry}"
-                )));
-            }
-            (min_p, max_p)
-        } else {
-            let p = parse_port(entry)?;
-            (p, p)
-        };
-        ranges.push((min_p, max_p));
-    }
-    Ok(ranges)
-}
-
-fn parse_port(s: &str) -> Result<u16, ConfigError> {
-    let p: u16 = s
-        .trim()
-        .parse()
-        .map_err(|_| ConfigError::Invalid(format!("invalid port: {s}")))?;
-    if p == 0 {
-        return Err(ConfigError::Invalid(format!("port out of range: {s}")));
-    }
-    Ok(p)
+    trojan_proto::parse_port_ranges(entries)
+        .map(|ranges| ranges.into_iter().map(|r| (r.min, r.max)).collect())
+        .map_err(|e| ConfigError::Invalid(e.to_string()))
 }
 
 #[cfg(test)]
@@ -953,5 +1049,107 @@ mysql:
         assert_eq!(cfg.reverse.users.first().map(|u| u.allow_ports.clone()).unwrap_or_default(), vec!["27061", "27062-27065"]);
         assert_eq!(cfg.ignored_sections, vec!["api", "mysql", "router"]);
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn reject_invalid_shaping_and_bind_host_and_client_noop() {
+        let mut cfg = AppConfig {
+            run_type: RunType::Server,
+            local_addr: "127.0.0.1".to_string(),
+            local_port: 27100,
+            password: vec![SecretField::from("pw")],
+            ..Default::default()
+        };
+        cfg.ssl.cert = "c.pem".to_string();
+        cfg.ssl.key = "k.pem".to_string();
+
+        // frame_min > u16::MAX must be rejected before runtime clamp.
+        cfg.shaping.frame_min = 70_000;
+        cfg.shaping.frame_max = 80_000;
+        assert!(cfg.validate().is_err());
+
+        // Only one of frame_min/frame_max set must be rejected.
+        cfg.shaping.frame_min = 0;
+        cfg.shaping.frame_max = 4096;
+        assert!(cfg.validate().is_err());
+        cfg.shaping.frame_max = 0;
+
+        // Invalid min_tls_version rejected.
+        cfg.ssl.min_tls_version = "1.1".to_string();
+        assert!(cfg.validate().is_err());
+        cfg.ssl.min_tls_version.clear();
+
+        // Invalid bind_host hostname rejected when reverse enabled.
+        cfg.reverse.enabled = true;
+        cfg.reverse.default_bind_host = "not-an-ip".to_string();
+        assert!(cfg.validate().is_err());
+        cfg.reverse.default_bind_host = "127.0.0.1".to_string();
+
+        // Duplicate reverse user passwords rejected.
+        cfg.reverse.users = vec![
+            ReverseUserConfig {
+                password: SecretField::from("dup"),
+                allow_ports: vec!["27061".to_string()],
+                ..Default::default()
+            },
+            ReverseUserConfig {
+                password: SecretField::from("dup"),
+                allow_ports: vec!["27062".to_string()],
+                ..Default::default()
+            },
+        ];
+        assert!(cfg.validate().is_err());
+
+        // Privileged port warning emitted.
+        cfg.reverse.users.truncate(1);
+        if let Some(u) = cfg.reverse.users.first_mut() {
+            u.allow_ports = vec!["443".to_string()];
+        }
+        assert!(cfg.validate().is_ok());
+        assert!(!cfg.warnings().is_empty());
+
+        // No-op client config rejected.
+        let cli = AppConfig {
+            run_type: RunType::Client,
+            remote_addr: "127.0.0.1".to_string(),
+            remote_port: 443,
+            password: vec![SecretField::from("pw")],
+            ..Default::default()
+        };
+        assert!(cli.validate().is_err());
+
+        // Cascade with omitted reverse.enabled still validates default_bind_host.
+        let mut cascade = AppConfig {
+            run_type: RunType::Cascade,
+            local_addr: "127.0.0.1".to_string(),
+            local_port: 27100,
+            ..Default::default()
+        };
+        cascade.ssl.cert = "c.pem".to_string();
+        cascade.ssl.key = "k.pem".to_string();
+        cascade.reverse.enabled = false;
+        cascade.reverse.default_bind_host = "localhost".to_string();
+        cascade.reverse.users = vec![ReverseUserConfig {
+            password: SecretField::from("pw"),
+            allow_ports: vec!["27061".to_string()],
+            ..Default::default()
+        }];
+        assert!(cascade.validate().is_err());
+
+        // plain_port > 0 validates websocket.path even if enabled/plain are false.
+        let mut ws_srv = AppConfig {
+            run_type: RunType::Server,
+            local_addr: "127.0.0.1".to_string(),
+            local_port: 27100,
+            password: vec![SecretField::from("pw")],
+            ..Default::default()
+        };
+        ws_srv.ssl.cert = "c.pem".to_string();
+        ws_srv.ssl.key = "k.pem".to_string();
+        ws_srv.websocket.enabled = false;
+        ws_srv.websocket.plain = false;
+        ws_srv.websocket.plain_port = 27101;
+        ws_srv.websocket.path = "no-leading-slash".to_string();
+        assert!(ws_srv.validate().is_err());
     }
 }

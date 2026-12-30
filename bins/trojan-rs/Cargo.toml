@@ -24,7 +24,7 @@ serde_yaml.workspace = true
 sha2.workspace = true
 smux-shaped.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
