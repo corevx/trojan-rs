@@ -1,0 +1,54 @@
+# syntax=docker/dockerfile:1
+
+ARG RUST_VERSION=1.92
+FROM rust:${RUST_VERSION}-bookworm AS builder
+
+# cmake + build-essential are required for aws-lc-sys (default TLS provider).
+# Override CARGO_FEATURES="--no-default-features --features tls-ring" to build with ring.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake \
+    build-essential \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+# Optional mirror override for restricted networks (e.g. sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/).
+ARG CARGO_MIRROR=""
+RUN if [ -n "${CARGO_MIRROR}" ]; then \
+        mkdir -p "${CARGO_HOME:-/usr/local/cargo}"; \
+        printf '[source.crates-io]\nreplace-with = "mirror"\n\n[source.mirror]\nregistry = "%s"\n' "${CARGO_MIRROR}" \
+            > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
+    fi
+
+ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock deny.toml ./
+COPY crates ./crates
+COPY bins ./bins
+
+ARG CARGO_FEATURES=""
+RUN if [ -n "${CARGO_FEATURES}" ]; then \
+        cargo build --release --locked -p trojan-rs ${CARGO_FEATURES}; \
+    else \
+        cargo build --release --locked -p trojan-rs; \
+    fi
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin trojan
+
+COPY --from=builder /src/target/release/trojan-rs /usr/local/bin/trojan-rs
+
+RUN mkdir -p /etc/trojan-rs && chown -R trojan:trojan /etc/trojan-rs
+
+USER trojan
+WORKDIR /etc/trojan-rs
+
+EXPOSE 443 27100
+
+ENTRYPOINT ["/usr/local/bin/trojan-rs"]
+CMD ["-c", "/etc/trojan-rs/config.yaml"]
