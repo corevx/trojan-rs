@@ -491,3 +491,60 @@ async fn single_read_sniff_for_tls_and_inner_demux() {
     cli_tls.flush().await.unwrap_or_else(|e| panic!("{e}"));
     srv_task.await.unwrap_or_else(|e| panic!("{e}"));
 }
+
+#[tokio::test]
+async fn demux_empty_prefix_timeout_returns_empty_timeout_not_error() {
+    let (_c, s) = tokio::io::duplex(1024);
+    let res = demux_http_or_trojan(s, Duration::from_millis(50))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(res, InnerDemux::EmptyTimeout { .. }));
+}
+
+#[tokio::test]
+async fn relay_half_close_cancels_on_error() {
+    struct FailRead;
+    impl tokio::io::AsyncRead for FailRead {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "boom",
+            )))
+        }
+    }
+    impl tokio::io::AsyncWrite for FailRead {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut a = FailRead;
+    let (mut b, _peer) = tokio::io::duplex(1024);
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        transport_tls::relay_half_close(&mut a, &mut b, Duration::from_secs(30)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("relay hung instead of cancelling sibling"));
+    assert!(res.is_err());
+}

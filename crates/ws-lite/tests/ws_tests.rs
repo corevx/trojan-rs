@@ -543,3 +543,184 @@ async fn client_connect_rejects_crlf_injection() -> TestResult {
     assert!(connect(c3, &bad_origin).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn partial_write_flushes_on_poll_read() -> TestResult {
+    struct OneShotBlockWriter {
+        incoming: Vec<u8>,
+        pos: usize,
+        writes: Arc<Mutex<Vec<u8>>>,
+        block_next: bool,
+    }
+    impl AsyncRead for OneShotBlockWriter {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.pos < self.incoming.len() {
+                let take = (self.incoming.len() - self.pos).min(buf.remaining());
+                if let Some(s) = self.incoming.get(self.pos..self.pos + take) {
+                    buf.put_slice(s);
+                }
+                self.pos += take;
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+    impl AsyncWrite for OneShotBlockWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.block_next {
+                self.block_next = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if let Ok(mut w) = self.writes.lock() {
+                w.extend_from_slice(buf);
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let inner = OneShotBlockWriter {
+        incoming: Vec::new(),
+        pos: 0,
+        writes: Arc::clone(&writes),
+        block_next: true,
+    };
+    let mut srv = WsStream::new_server(inner, BytesMut::new(), true);
+    // Write returns Ok immediately while inner blocked; frame remains in write_buf.
+    let n = srv.write(b"hello").await?;
+    assert_eq!(n, 5);
+    assert!(writes.lock().map_err(|_| "lock")?.is_empty());
+
+    // Calling poll_read MUST drain write_buf even with no pending_ctrl frames.
+    let mut rb = [0u8; 16];
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(20), srv.read(&mut rb)).await;
+    let drained = writes.lock().map_err(|_| "lock")?.clone();
+    assert_eq!(drained.as_slice(), &[0x82, 5, b'h', b'e', b'l', b'l', b'o']);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_excessive_empty_continuation_frames() -> TestResult {
+    let (mut client_io, server_io) = duplex(8192);
+    let mut srv = WsStream::new_server(server_io, BytesMut::new(), true);
+    let mut batch = build_client_frame(0x2, false, 0, &[], true);
+    for _ in 0..20 {
+        batch.extend_from_slice(&build_client_frame(0x0, false, 0, &[], true));
+    }
+    client_io.write_all(&batch).await?;
+    let mut buf = [0u8; 32];
+    assert!(srv.read(&mut buf).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_http11_rejects_dup_host_and_checks_ws_version_after_key() -> TestResult {
+    let cfg = ServerConfig {
+        path: Some("/ws".to_string()),
+        host: Some("example.com".to_string()),
+        ..Default::default()
+    };
+
+    // Duplicate Host header -> Rejected(NotHttp).
+    let (mut c1, s1) = duplex(4096);
+    c1.write_all(
+        b"GET /ws HTTP/1.1\r\nHost: example.com\r\nHost: evil.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    .await?;
+    assert!(matches!(
+        accept(s1, &cfg).await?,
+        ServerHandshakeOutcome::Rejected {
+            reason: RejectReason::NotHttp,
+            ..
+        }
+    ));
+
+    // Invalid Sec-WebSocket-Version -> 400 BadRequest.
+    let (mut c2, s2) = duplex(4096);
+    c2.write_all(
+        b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\n\r\n",
+    )
+    .await?;
+    assert!(matches!(
+        accept(s2, &cfg).await?,
+        ServerHandshakeOutcome::BadRequest(_)
+    ));
+
+    // Invalid non-numeric Host port -> Rejected(HostMismatch).
+    let (mut c3, s3) = duplex(4096);
+    c3.write_all(
+        b"GET /ws HTTP/1.1\r\nHost: example.com:notaport\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    .await?;
+    assert!(matches!(
+        accept(s3, &cfg).await?,
+        ServerHandshakeOutcome::Rejected {
+            reason: RejectReason::HostMismatch,
+            ..
+        }
+    ));
+
+    // IPv6 bracketed Host with port matches bare IPv6 expected host.
+    let v6_cfg = ServerConfig {
+        path: Some("/ws".to_string()),
+        host: Some("::1".to_string()),
+        ..Default::default()
+    };
+    let (mut c4, s4) = duplex(4096);
+    c4.write_all(
+        b"GET /ws HTTP/1.1\r\nHost: [::1]:443\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    .await?;
+    assert!(matches!(
+        accept(s4, &v6_cfg).await?,
+        ServerHandshakeOutcome::Accepted(_)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn truncated_frame_eof_returns_unexpected_eof() -> TestResult {
+    let (mut client_io, server_io) = duplex(1024);
+    let mut srv = WsStream::new_server(server_io, BytesMut::new(), true);
+    client_io.write_all(&[0x82, 0x85, 0x01]).await?;
+    drop(client_io);
+    let mut buf = [0u8; 16];
+    let err = srv.read(&mut buf).await.err().ok_or("expected EOF error")?;
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    Ok(())
+}
+
+#[tokio::test]
+async fn allows_multiple_connection_header_lines() -> TestResult {
+    let cfg = ServerConfig {
+        path: Some("/ws".to_string()),
+        host: Some("example.com".to_string()),
+        ..Default::default()
+    };
+    let (mut cli, srv) = duplex(4096);
+    cli.write_all(
+        b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    .await?;
+    assert!(matches!(
+        accept(srv, &cfg).await?,
+        ServerHandshakeOutcome::Accepted(_)
+    ));
+    Ok(())
+}

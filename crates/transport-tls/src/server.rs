@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use rustls::ServerConfig;
 use rustls::version::{TLS12, TLS13};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
@@ -181,15 +181,30 @@ pub fn looks_like_tls_client_hello(prefix: &[u8]) -> bool {
 }
 
 /// Sniffs whether an inbound TCP stream is TLS or plaintext, performing the async
-/// TLS handshake under `handshake_timeout` if it starts with a TLS ClientHello.
+/// TLS handshake under a single shared `handshake_timeout` deadline.
 pub async fn accept_tls_or_fallback<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
+    stream: S,
     acceptor: &TlsAcceptor,
     handshake_timeout: Duration,
 ) -> Result<OuterDemux<S>, TlsError> {
+    accept_tls_or_fallback_deadline(
+        stream,
+        acceptor,
+        tokio::time::Instant::now() + handshake_timeout,
+    )
+    .await
+}
+
+/// Like [`accept_tls_or_fallback`], enforcing a caller-provided shared `deadline`
+/// across both the opening record sniff and the TLS handshake.
+pub async fn accept_tls_or_fallback_deadline<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    acceptor: &TlsAcceptor,
+    deadline: tokio::time::Instant,
+) -> Result<OuterDemux<S>, TlsError> {
     let mut prefix = Vec::new();
     let mut buf = [0u8; 512];
-    let sniff_res = tokio::time::timeout(handshake_timeout, async {
+    let sniff_res = tokio::time::timeout_at(deadline, async {
         while prefix.len() < 3 {
             let n = stream.read(&mut buf).await?;
             if n == 0 {
@@ -217,7 +232,7 @@ pub async fn accept_tls_or_fallback<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     let prefixed = PrefixedStream::new(prefix, stream);
-    let tls_stream = tokio::time::timeout(handshake_timeout, acceptor.accept(prefixed))
+    let tls_stream = tokio::time::timeout_at(deadline, acceptor.accept(prefixed))
         .await
         .map_err(|_| TlsError::HandshakeTimeout)?
         .map_err(TlsError::Io)?;
@@ -234,6 +249,11 @@ pub enum InnerDemux<S> {
     /// Not an HTTP/1.x request; pass `prefix` + `stream` directly to Trojan sniffing.
     Trojan {
         prefix: Vec<u8>,
+        stream: S,
+    },
+    /// Peer stayed silent past `timeout` without sending any bytes (route to fallback
+    /// rather than hard-closing, avoiding a silent-connection probing oracle).
+    EmptyTimeout {
         stream: S,
     },
     Eof,
@@ -307,10 +327,9 @@ pub async fn demux_http_or_trojan<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(inner) => inner?,
         Err(_) => {
             if prefix.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "inner protocol sniff timed out",
-                ));
+                // Silent TLS preconnect / delayed HTTP probe: hand off to fallback
+                // rather than hard-closing at the sniff window (avoids probing oracle).
+                return Ok(InnerDemux::EmptyTimeout { stream });
             }
             // Partial HTTP-method prefix stalled before completing: hand it off
             // with all read bytes intact so caller can fall back without dropping
@@ -324,76 +343,5 @@ pub async fn demux_http_or_trojan<S: AsyncRead + AsyncWrite + Unpin>(
         None => Ok(InnerDemux::Eof),
         Some(true) => Ok(InnerDemux::Http { prefix, stream }),
         Some(false) => Ok(InnerDemux::Trojan { prefix, stream }),
-    }
-}
-
-/// Bidirectional fallback relay that strictly preserves TCP half-close semantics.
-///
-/// When one direction hits EOF, it calls `AsyncWriteExt::shutdown()` on the peer's
-/// write half and **continues** relaying the reverse direction until it finishes
-/// (or `idle_timeout` expires). This prevents truncating HTTP responses after a
-/// client sends FIN (`shutdown(SHUT_WR)`).
-pub async fn relay_half_close<A, B>(
-    a: &mut A,
-    b: &mut B,
-    idle_timeout: Duration,
-) -> io::Result<(u64, u64)>
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
-    let (mut ar, mut aw) = tokio::io::split(a);
-    let (mut br, mut bw) = tokio::io::split(b);
-
-    let a_to_b = copy_with_idle_and_shutdown(&mut ar, &mut bw, idle_timeout);
-    let b_to_a = copy_with_idle_and_shutdown(&mut br, &mut aw, idle_timeout);
-
-    let (res_ab, res_ba) = tokio::join!(a_to_b, b_to_a);
-    let tx = res_ab?;
-    let rx = res_ba?;
-    Ok((tx, rx))
-}
-
-async fn copy_with_idle_and_shutdown<R, W>(
-    reader: &mut R,
-    writer: &mut W,
-    idle_timeout: Duration,
-) -> io::Result<u64>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; 8192];
-    let mut total: u64 = 0;
-    loop {
-        let n = if idle_timeout.is_zero() {
-            reader.read(&mut buf).await?
-        } else {
-            match tokio::time::timeout(idle_timeout, reader.read(&mut buf)).await {
-                Ok(res) => res?,
-                Err(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "fallback relay idle timeout",
-                    ));
-                }
-            }
-        };
-        if n == 0 {
-            // Propagate half-close FIN while keeping the reverse direction alive.
-            let _ = writer.shutdown().await;
-            return Ok(total);
-        }
-        let chunk = buf.get(..n).unwrap_or(&[]);
-        if idle_timeout.is_zero() {
-            writer.write_all(chunk).await?;
-        } else {
-            tokio::time::timeout(idle_timeout, writer.write_all(chunk))
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "fallback relay write timeout")
-                })??;
-        }
-        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
     }
 }

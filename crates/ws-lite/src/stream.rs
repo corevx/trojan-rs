@@ -32,6 +32,15 @@ enum ReadState {
     },
 }
 
+/// Maximum non-data frames (zero-len/Ping/Pong) processed per `poll_read` call.
+const MAX_NON_DATA_FRAMES_PER_POLL: usize = 32;
+
+/// Maximum consecutive zero-length data/continuation frames before rejecting peer.
+const MAX_CONSECUTIVE_EMPTY_FRAMES: usize = 16;
+
+/// Maximum single outbound WebSocket frame payload size to cap per-connection spike.
+const MAX_WRITE_FRAME_SIZE: usize = 256 * 1024;
+
 /// Framed RFC 6455 stream implementing [`AsyncRead`] and [`AsyncWrite`].
 ///
 /// Key properties:
@@ -55,6 +64,7 @@ pub struct WsStream<S> {
     read_state: ReadState,
     in_fragment: bool,
     frag_msg_bytes: usize,
+    empty_data_streak: usize,
     ctrl_buf: [u8; MAX_CONTROL_PAYLOAD],
     read_closed: bool,
 
@@ -80,6 +90,7 @@ impl<S> WsStream<S> {
             read_state: ReadState::Header,
             in_fragment: false,
             frag_msg_bytes: 0,
+            empty_data_streak: 0,
             ctrl_buf: [0u8; MAX_CONTROL_PAYLOAD],
             read_closed: false,
             write_buf: BytesMut::new(),
@@ -104,6 +115,7 @@ impl<S> WsStream<S> {
             read_state: ReadState::Header,
             in_fragment: false,
             frag_msg_bytes: 0,
+            empty_data_streak: 0,
             ctrl_buf: [0u8; MAX_CONTROL_PAYLOAD],
             read_closed: false,
             write_buf: BytesMut::new(),
@@ -409,11 +421,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
             return Poll::Ready(Ok(()));
         }
 
-        // Best-effort flush of any queued control frames (e.g. Pong/Close).
-        if !this.pending_ctrl.is_empty() {
-            let _ = this.poll_drain_outbound(cx);
+        // Best-effort flush of any partially written data frame or queued control
+        // frame (prevents deadlock when a caller writes without flushing and then reads).
+        if (!this.write_buf.is_empty() || !this.pending_ctrl.is_empty())
+            && let Poll::Ready(Err(e)) = this.poll_drain_outbound(cx)
+        {
+            return Poll::Ready(Err(e));
         }
 
+        let mut non_data_this_poll = 0usize;
         loop {
             match this.read_state {
                 ReadState::Header => {
@@ -429,6 +445,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                     Self::shrink_if_needed(&mut this.read_buf);
                     match this.poll_read_more(cx) {
                         Poll::Ready(Ok(0)) => {
+                            if !this.read_buf.is_empty() || this.in_fragment {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "unexpected EOF inside truncated WebSocket frame",
+                                )));
+                            }
                             this.read_closed = true;
                             return Poll::Ready(Ok(()));
                         }
@@ -446,11 +468,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                     fin,
                 } => {
                     if remaining == 0 {
+                        this.empty_data_streak = this.empty_data_streak.saturating_add(1);
+                        if this.empty_data_streak > MAX_CONSECUTIVE_EMPTY_FRAMES {
+                            return Poll::Ready(Err(WsError::InvalidHttp(
+                                "too many consecutive empty WebSocket frames".to_string(),
+                            )
+                            .into()));
+                        }
                         if fin {
                             this.in_fragment = false;
                             this.frag_msg_bytes = 0;
                         }
                         this.read_state = ReadState::Header;
+                        non_data_this_poll = non_data_this_poll.saturating_add(1);
+                        if non_data_this_poll >= MAX_NON_DATA_FRAMES_PER_POLL {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
                         continue;
                     }
                     if buf.remaining() == 0 {
@@ -458,6 +492,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                     }
 
                     if !this.read_buf.is_empty() {
+                        this.empty_data_streak = 0;
                         let take = remaining
                             .min(this.read_buf.len())
                             .min(buf.remaining())
@@ -569,8 +604,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                                 this.queue_control_frame(OP_PONG, p);
                                 let _ = this.poll_drain_outbound(cx);
                             }
+                            non_data_this_poll = non_data_this_poll.saturating_add(1);
+                            if non_data_this_poll >= MAX_NON_DATA_FRAMES_PER_POLL {
+                                cx.waker().wake_by_ref();
+                                return Poll::Pending;
+                            }
                         }
-                        OP_PONG => {}
+                        OP_PONG => {
+                            non_data_this_poll = non_data_this_poll.saturating_add(1);
+                            if non_data_this_poll >= MAX_NON_DATA_FRAMES_PER_POLL {
+                                cx.waker().wake_by_ref();
+                                return Poll::Pending;
+                            }
+                        }
                         OP_CLOSE => {
                             this.read_closed = true;
                             // Echo status code if present (>= 2 bytes), else empty Close.
@@ -617,7 +663,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
             return Poll::Ready(Ok(0));
         }
 
-        let frame_len = buf.len().min(this.max_message_size);
+        let frame_len = buf
+            .len()
+            .min(this.max_message_size)
+            .min(MAX_WRITE_FRAME_SIZE);
         let Some(payload) = buf.get(..frame_len) else {
             return Poll::Ready(Ok(0));
         };

@@ -130,6 +130,25 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
+fn warn_if_insecure_key_permissions(key_path: &Path, meta: &std::fs::Metadata) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                path = %key_path.display(),
+                mode = %format_args!("{mode:04o}"),
+                "TLS private key file has overly permissive permissions; recommend chmod 0600"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (key_path, meta);
+    }
+}
+
 /// Thread-safe `ResolvesServerCert` implementation supporting atomic hot-reload
 /// from disk without interrupting established TLS connections.
 ///
@@ -173,6 +192,7 @@ impl HotReloadCertResolver {
     ) -> Result<Self, TlsError> {
         let cert_meta = std::fs::metadata(&cert_path)?;
         let key_meta = std::fs::metadata(&key_path)?;
+        warn_if_insecure_key_permissions(&key_path, &key_meta);
         let cert_bytes = std::fs::read(&cert_path)?;
         let key_bytes = Zeroizing::new(std::fs::read(&key_path)?);
         let key = load_certified_key_from_pem(&cert_bytes, &key_bytes, &provider)?;

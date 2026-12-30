@@ -108,9 +108,10 @@ struct ParsedRequest<'a> {
     target: &'a str,
     version: &'a str,
     upgrade: Option<&'a str>,
-    connection: Option<&'a str>,
+    connection_has_upgrade: bool,
     host: Option<&'a str>,
     ws_key: Option<&'a str>,
+    ws_version: Option<&'a str>,
 }
 
 /// Performs an async server-side RFC 6455 HTTP/1.1 upgrade handshake.
@@ -196,7 +197,7 @@ where
         });
     };
 
-    if !req.method.eq_ignore_ascii_case("GET") || !req.version.starts_with("HTTP/1.") {
+    if req.method != "GET" || req.version != "HTTP/1.1" {
         return Ok(ServerHandshakeOutcome::Rejected {
             stream,
             preread: buf.freeze(),
@@ -207,9 +208,7 @@ where
     let is_upgrade = req
         .upgrade
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
-    let conn_has_upgrade = req
-        .connection
-        .is_some_and(|v| header_has_token(v, "upgrade"));
+    let conn_has_upgrade = req.connection_has_upgrade;
     if !is_upgrade || !conn_has_upgrade {
         return Ok(ServerHandshakeOutcome::Rejected {
             stream,
@@ -244,8 +243,14 @@ where
         }
     }
 
+    // Validate Sec-WebSocket-Key (16-byte Base64 nonce) BEFORE Sec-WebSocket-Version
+    // so missing/invalid key always returns 400 Bad Request cleanly.
     let key = req.ws_key.map(str::trim).unwrap_or("");
-    if key.is_empty() {
+    let key_ok = !key.is_empty()
+        && BASE64_STANDARD
+            .decode(key.as_bytes())
+            .is_ok_and(|decoded| decoded.len() == 16);
+    if !key_ok {
         let _ = stream
             .write_all(
                 b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
@@ -254,6 +259,17 @@ where
         let _ = stream.flush().await;
         return Ok(ServerHandshakeOutcome::BadRequest(WsError::MissingHeader(
             "Sec-WebSocket-Key",
+        )));
+    }
+    if req.ws_version.map(str::trim) != Some("13") {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await;
+        let _ = stream.flush().await;
+        return Ok(ServerHandshakeOutcome::BadRequest(WsError::InvalidHttp(
+            "missing or unsupported Sec-WebSocket-Version (expected 13)".to_string(),
         )));
     }
 
@@ -275,7 +291,7 @@ where
 }
 
 fn has_header_injection(s: &str) -> bool {
-    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+    s.bytes().any(|b| b <= 0x20 || b == 0x7f)
 }
 
 /// Performs an async client-side RFC 6455 HTTP/1.1 upgrade handshake.
@@ -351,14 +367,20 @@ where
     let header_str = std::str::from_utf8(header_bytes)
         .map_err(|_| WsError::InvalidHttp("non-UTF-8 response header".to_string()))?;
 
-    let (status, upgrade, accept_hdr) = parse_response(header_str)?;
-    if status != 101 {
-        return Err(WsError::UnexpectedStatus(status));
+    let resp = parse_response(header_str)?;
+    if resp.status != 101 {
+        return Err(WsError::UnexpectedStatus(resp.status));
     }
-    if !upgrade.is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket")) {
+    if !resp
+        .upgrade
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"))
+    {
         return Err(WsError::MissingHeader("Upgrade: websocket"));
     }
-    match accept_hdr.map(str::trim) {
+    if !resp.connection_has_upgrade {
+        return Err(WsError::MissingHeader("Connection: Upgrade"));
+    }
+    match resp.accept.map(str::trim) {
         Some(val) if val == expected_accept => {}
         Some(_) => return Err(WsError::BadAcceptKey),
         None => return Err(WsError::MissingHeader("Sec-WebSocket-Accept")),
@@ -400,55 +422,112 @@ fn host_matches(actual: &str, expected: &str) -> bool {
     if actual.eq_ignore_ascii_case(expected) {
         return true;
     }
-    if !expected.contains(':') {
-        let actual_no_port = strip_port(actual);
-        return actual_no_port.eq_ignore_ascii_case(expected);
+    let Some(actual_no_port) = strip_valid_port(actual) else {
+        return false;
+    };
+    if actual_no_port.eq_ignore_ascii_case(expected) {
+        return true;
+    }
+    let expected_has_port = if expected.starts_with('[') {
+        expected.contains("]:")
+    } else if let Some((h, _)) = expected.rsplit_once(':') {
+        !h.contains(':')
+    } else {
+        false
+    };
+    if !expected_has_port {
+        let actual_bare = actual_no_port
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(actual_no_port);
+        let expected_bare = expected
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(expected);
+        return actual_bare.eq_ignore_ascii_case(expected_bare);
     }
     false
 }
 
-fn strip_port(host: &str) -> &str {
+fn strip_valid_port(host: &str) -> Option<&str> {
     if host.starts_with('[') {
-        // IPv6 literal `[::1]:443`
-        if let Some(end) = host.find(']') {
-            return host.get(..=end).unwrap_or(host);
+        let end = host.find(']')?;
+        let bracketed = host.get(..=end)?;
+        let rest = host.get(end + 1..)?;
+        if rest.is_empty() {
+            return Some(bracketed);
         }
-        return host;
+        let port_str = rest.strip_prefix(':')?;
+        let port: u16 = port_str.parse().ok()?;
+        return (port > 0 && port_str.bytes().all(|b| b.is_ascii_digit())).then_some(bracketed);
     }
-    host.rsplit_once(':').map_or(host, |(h, _)| h)
+    if let Some((h, port_str)) = host.rsplit_once(':') {
+        if h.contains(':') {
+            // Bare IPv6 literal without brackets or port.
+            return Some(host);
+        }
+        let port: u16 = port_str.parse().ok()?;
+        return (port > 0 && port_str.bytes().all(|b| b.is_ascii_digit())).then_some(h);
+    }
+    Some(host)
+}
+
+fn has_illegal_ctl(s: &str) -> bool {
+    s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 fn parse_request(header: &str) -> Option<ParsedRequest<'_>> {
     let mut lines = header.split("\r\n");
     let request_line = lines.next()?;
-    let mut parts = request_line.split_whitespace();
+    if has_illegal_ctl(request_line) {
+        return None;
+    }
+    let mut parts = request_line.split(' ');
     let method = parts.next()?;
     let target = parts.next()?;
     let version = parts.next()?;
-    if parts.next().is_some() {
+    if parts.next().is_some() || method.is_empty() || target.is_empty() || version.is_empty() {
         return None;
     }
 
     let mut upgrade = None;
-    let mut connection = None;
+    let mut connection_has_upgrade = false;
     let mut host = None;
     let mut ws_key = None;
+    let mut ws_version = None;
 
     for line in lines {
         if line.is_empty() {
             break;
         }
+        if has_illegal_ctl(line) {
+            return None;
+        }
         let (name, value) = line.split_once(':')?;
-        let name = name.trim();
+        // RFC 9112 §5.1: no whitespace allowed inside/after header field name.
+        if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return None;
+        }
         let value = value.trim();
         if name.eq_ignore_ascii_case("upgrade") {
-            upgrade = Some(value);
+            if upgrade.replace(value).is_some() {
+                return None;
+            }
         } else if name.eq_ignore_ascii_case("connection") {
-            connection = Some(value);
+            // RFC 9110 §5.3: multiple Connection header lines are valid and equivalent to comma-joining.
+            connection_has_upgrade |= header_has_token(value, "upgrade");
         } else if name.eq_ignore_ascii_case("host") {
-            host = Some(value);
+            if host.replace(value).is_some() {
+                return None;
+            }
         } else if name.eq_ignore_ascii_case("sec-websocket-key") {
-            ws_key = Some(value);
+            if ws_key.replace(value).is_some() {
+                return None;
+            }
+        } else if name.eq_ignore_ascii_case("sec-websocket-version")
+            && ws_version.replace(value).is_some()
+        {
+            return None;
         }
     }
 
@@ -457,22 +536,35 @@ fn parse_request(header: &str) -> Option<ParsedRequest<'_>> {
         target,
         version,
         upgrade,
-        connection,
+        connection_has_upgrade,
         host,
         ws_key,
+        ws_version,
     })
 }
 
-fn parse_response(header: &str) -> Result<(u16, Option<&str>, Option<&str>), WsError> {
+struct ParsedResponse<'a> {
+    status: u16,
+    upgrade: Option<&'a str>,
+    connection_has_upgrade: bool,
+    accept: Option<&'a str>,
+}
+
+fn parse_response(header: &str) -> Result<ParsedResponse<'_>, WsError> {
     let mut lines = header.split("\r\n");
     let status_line = lines
         .next()
         .ok_or_else(|| WsError::InvalidHttp("empty response status line".to_string()))?;
-    let mut parts = status_line.split_whitespace();
+    if has_illegal_ctl(status_line) {
+        return Err(WsError::InvalidHttp(
+            "response status line contains control characters".to_string(),
+        ));
+    }
+    let mut parts = status_line.split(' ');
     let version = parts
         .next()
         .ok_or_else(|| WsError::InvalidHttp("missing HTTP version".to_string()))?;
-    if !version.starts_with("HTTP/1.") {
+    if version != "HTTP/1.1" {
         return Err(WsError::InvalidHttp(format!(
             "unsupported HTTP version: {version}"
         )));
@@ -485,20 +577,44 @@ fn parse_response(header: &str) -> Result<(u16, Option<&str>, Option<&str>), WsE
         .map_err(|_| WsError::InvalidHttp(format!("invalid status code: {status_str}")))?;
 
     let mut upgrade = None;
+    let mut connection_has_upgrade = false;
     let mut accept = None;
     for line in lines {
         if line.is_empty() {
             break;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim();
-            let value = value.trim();
-            if name.eq_ignore_ascii_case("upgrade") {
-                upgrade = Some(value);
-            } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
-                accept = Some(value);
+        if has_illegal_ctl(line) {
+            return Err(WsError::InvalidHttp(
+                "response header contains control characters".to_string(),
+            ));
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| WsError::InvalidHttp("malformed response header line".to_string()))?;
+        if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(WsError::InvalidHttp(
+                "invalid response header field name".to_string(),
+            ));
+        }
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("upgrade") {
+            if upgrade.replace(value).is_some() {
+                return Err(WsError::InvalidHttp("duplicate Upgrade header".to_string()));
             }
+        } else if name.eq_ignore_ascii_case("connection") {
+            connection_has_upgrade |= header_has_token(value, "upgrade");
+        } else if name.eq_ignore_ascii_case("sec-websocket-accept")
+            && accept.replace(value).is_some()
+        {
+            return Err(WsError::InvalidHttp(
+                "duplicate Sec-WebSocket-Accept header".to_string(),
+            ));
         }
     }
-    Ok((status, upgrade, accept))
+    Ok(ParsedResponse {
+        status,
+        upgrade,
+        connection_has_upgrade,
+        accept,
+    })
 }

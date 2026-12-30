@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use smux_shaped::{
     CMD_FIN, CMD_NOP, CMD_PSH, CMD_SYN, CMD_UPD, Config, HEADER_SIZE, Role, Session, ShapingConfig,
-    Version,
+    UpdPayload, Version,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, duplex};
 
@@ -677,5 +677,246 @@ async fn stalled_rx_stream_does_not_block_outbound_writes() -> TestResult {
 
     cli.close().await;
     srv.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn burst_open_over_ctrl_queue_cap_no_deadlock() -> TestResult {
+    let (c_io, s_io) = duplex(256 * 1024);
+    let cli = Arc::new(Session::client(c_io, no_keepalive_cfg(Version::V1))?);
+    let srv = Session::server(s_io, no_keepalive_cfg(Version::V1))?;
+
+    let accept_task = tokio::spawn(async move {
+        let mut streams = Vec::with_capacity(600);
+        for _ in 0..600 {
+            streams.push(srv.accept_stream().await?);
+        }
+        Ok::<(Vec<smux_shaped::Stream>, Session), Box<dyn std::error::Error + Send + Sync>>((
+            streams, srv,
+        ))
+    });
+
+    let open_res = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut handles = Vec::with_capacity(600);
+        for _ in 0..600 {
+            let c = Arc::clone(&cli);
+            handles.push(tokio::spawn(async move { c.open_stream().await }));
+        }
+        let mut out = Vec::with_capacity(600);
+        for h in handles {
+            out.push(h.await??);
+        }
+        Ok::<Vec<smux_shaped::Stream>, Box<dyn std::error::Error + Send + Sync>>(out)
+    })
+    .await??;
+    assert_eq!(open_res.len(), 600);
+    let (accepted, srv) = tokio::time::timeout(Duration::from_secs(5), accept_task).await???;
+    assert_eq!(accepted.len(), 600);
+    drop(open_res);
+    drop(accepted);
+    cli.close().await;
+    srv.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v2_receive_window_overflow_and_bad_cmd_upd_rejected() -> TestResult {
+    // 1. v2 receive window overflow closes session immediately.
+    let (mut raw_cli, s_io) = duplex(64 * 1024);
+    let srv_cfg = Config {
+        version: Version::V2,
+        keepalive_disabled: true,
+        max_frame_size: 4096,
+        max_stream_buffer: 4096,
+        max_receive_buffer: 64 * 1024,
+        ..Default::default()
+    };
+    let srv = Session::server(s_io, srv_cfg)?;
+    let mut syn_hdr = [2u8, smux_shaped::CMD_SYN, 0, 0, 1, 0, 0, 0];
+    raw_cli.write_all(&syn_hdr).await?;
+    let _st = srv.accept_stream().await?;
+    let chunk = vec![0x5Au8; 4096];
+    let psh_hdr = [2u8, smux_shaped::CMD_PSH, 0, 16, 1, 0, 0, 0]; // 4096 BE? no LE: 0x1000
+    let mut psh = Vec::new();
+    psh.extend_from_slice(&psh_hdr);
+    psh.extend_from_slice(&chunk);
+    raw_cli.write_all(&psh).await?;
+    raw_cli.write_all(&psh).await?;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(srv.is_closed(), "v2 overflow must fail session");
+    srv.close().await;
+
+    // 2. cmdUPD window > i32::MAX closes session immediately.
+    let (mut raw_srv, c_io) = duplex(64 * 1024);
+    let cli = Session::client(c_io, no_keepalive_cfg(Version::V2))?;
+    let _cst = cli.open_stream().await?;
+    let mut upd_hdr = [2u8, smux_shaped::CMD_UPD, 8, 0, 1, 0, 0, 0];
+    let bad_upd = UpdPayload {
+        consumed: 0,
+        window: 0x8000_0000,
+    };
+    raw_srv.write_all(&upd_hdr).await?;
+    raw_srv.write_all(&bad_upd.encode()).await?;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(cli.is_closed(), "cmdUPD window > i32::MAX must fail session");
+    cli.close().await;
+
+    // 3. Non-zero length cmdSYN rejected at header decode (without sending payload).
+    let (mut raw_cli2, s_io2) = duplex(64 * 1024);
+    let srv2 = Session::server(s_io2, no_keepalive_cfg(Version::V1))?;
+    syn_hdr = [1u8, smux_shaped::CMD_SYN, 10, 0, 1, 0, 0, 0];
+    raw_cli2.write_all(&syn_hdr).await?;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(srv2.is_closed(), "non-zero cmdSYN must fail at header");
+    upd_hdr[0] = 0; // silence unused warning
+    let _ = upd_hdr;
+    srv2.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn data_waiters_dedup_no_starvation_under_churn() -> TestResult {
+    let (c_io, s_io) = duplex(16 * 1024);
+    let cfg = Config {
+        version: Version::V1,
+        keepalive_disabled: true,
+        max_frame_size: 1024,
+        send_queue_capacity: 2,
+        ..Default::default()
+    };
+    let cli = Session::client(c_io, cfg.clone())?;
+    let srv = Session::server(s_io, cfg)?;
+
+    let mut writers = Vec::new();
+    for i in 0..8u8 {
+        let mut st = cli.open_stream().await?;
+        writers.push(tokio::spawn(async move {
+            let payload = vec![i; 4096];
+            st.write_all(&payload).await?;
+            st.shutdown().await?;
+            Ok::<(), io::Error>(())
+        }));
+    }
+
+    let reader = tokio::spawn(async move {
+        let mut total = 0usize;
+        for _ in 0..8 {
+            let mut st = srv.accept_stream().await?;
+            let mut buf = Vec::new();
+            st.read_to_end(&mut buf).await?;
+            total += buf.len();
+        }
+        srv.close().await;
+        Ok::<usize, Box<dyn std::error::Error + Send + Sync>>(total)
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for w in writers {
+            w.await??;
+        }
+        let total = reader.await??;
+        assert_eq!(total, 8 * 4096);
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .await??;
+
+    cli.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sustained_bulk_writes_still_flush_control_stream() -> TestResult {
+    let (c_io, s_io) = duplex(16 * 1024);
+    let cfg = Config {
+        version: Version::V1,
+        keepalive_disabled: true,
+        max_frame_size: 4096,
+        send_queue_capacity: 64,
+        ..Default::default()
+    };
+    let cli = Session::client(c_io, cfg.clone())?;
+    let srv = Session::server(s_io, cfg)?;
+
+    let mut bulk_tx = cli.open_stream().await?;
+    let mut bulk_rx = srv.accept_stream().await?;
+    let mut ctrl_tx = cli.open_stream().await?;
+    let mut ctrl_rx = srv.accept_stream().await?;
+
+    let drain_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut total = 0usize;
+        while let Ok(n) = bulk_rx.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        total
+    });
+
+    let bulk_task = tokio::spawn(async move {
+        let chunk = vec![0xABu8; 4096];
+        for _ in 0..160 {
+            if bulk_tx.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+        let _ = bulk_tx.shutdown().await;
+    });
+
+    // While bulk_task continuously keeps send_queue busy, ctrl_tx.flush() MUST complete promptly.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        ctrl_tx.write_all(b"ping").await?;
+        ctrl_tx.flush().await?;
+        let mut got = [0u8; 4];
+        ctrl_rx.read_exact(&mut got).await?;
+        assert_eq!(&got, b"ping");
+        Ok::<(), io::Error>(())
+    })
+    .await??;
+
+    bulk_task.await?;
+    let _ = drain_task.await?;
+    cli.close().await;
+    srv.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v2_peer_window_shrink_does_not_deadlock() -> TestResult {
+    let (mut raw_srv, c_io) = duplex(64 * 1024);
+    let cli = Session::client(c_io, no_keepalive_cfg(Version::V2))?;
+    let mut cst = cli.open_stream().await?;
+
+    // Shrink peer window to a small positive value (1024 bytes).
+    let mut hdr = [0u8; HEADER_SIZE];
+    raw_srv.read_exact(&mut hdr).await?;
+    assert_eq!(hdr.get(1), Some(&CMD_SYN));
+    let upd_hdr = [2u8, CMD_UPD, 8, 0, 1, 0, 0, 0];
+    let upd = UpdPayload {
+        consumed: 0,
+        window: 1024,
+    };
+    raw_srv.write_all(&upd_hdr).await?;
+    raw_srv.write_all(&upd.encode()).await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Writer attempting 4096 bytes must still send the 1024-byte open window immediately.
+    let wt = tokio::spawn(async move {
+        let data = vec![0x7Eu8; 4096];
+        cst.write(&data).await
+    });
+    let mut psh_hdr = [0u8; HEADER_SIZE];
+    tokio::time::timeout(Duration::from_secs(2), raw_srv.read_exact(&mut psh_hdr)).await??;
+    assert_eq!(psh_hdr.get(1), Some(&CMD_PSH));
+    let len = u16::from_le_bytes([
+        psh_hdr.get(2).copied().unwrap_or(0),
+        psh_hdr.get(3).copied().unwrap_or(0),
+    ]);
+    assert!(len > 0 && len <= 1024);
+    let n = tokio::time::timeout(Duration::from_secs(2), wt).await???;
+    assert_eq!(n, usize::from(len));
+
+    cli.close().await;
     Ok(())
 }

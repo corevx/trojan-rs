@@ -229,8 +229,8 @@ struct SendQueueState {
     in_rr: HashSet<u32>,
     pending_fins: HashMap<u32, (u64, Option<Arc<StreamEntry>>)>,
     data_frame_count: usize,
-    ctrl_waiters: VecDeque<Waker>,
-    data_waiters: VecDeque<Waker>,
+    /// Deduplicated per-stream waiters parked on `send_queue_capacity`.
+    data_waiters: HashMap<u32, Waker>,
     io_waker: Option<Waker>,
 }
 
@@ -245,9 +245,23 @@ impl SendQueueState {
             in_rr: HashSet::new(),
             pending_fins: HashMap::new(),
             data_frame_count: 0,
-            ctrl_waiters: VecDeque::new(),
-            data_waiters: VecDeque::new(),
+            data_waiters: HashMap::new(),
             io_waker: None,
+        }
+    }
+
+    fn wake_one_or_all_data_waiters(&mut self) {
+        if self.data_waiters.is_empty() {
+            return;
+        }
+        if self.data_frame_count == 0 {
+            for (_, w) in self.data_waiters.drain() {
+                w.wake();
+            }
+        } else if let Some(&sid) = self.data_waiters.keys().next()
+            && let Some(w) = self.data_waiters.remove(&sid)
+        {
+            w.wake();
         }
     }
 
@@ -271,9 +285,6 @@ impl SendQueueState {
     ) -> Option<OutboundItem> {
         // Priority 1: SYN / NOP control frames.
         if let Some((cmd, sid)) = self.ctrl.pop_front() {
-            if let Some(w) = self.ctrl_waiters.pop_front() {
-                w.wake();
-            }
             let hdr = FrameHeader {
                 version,
                 cmd,
@@ -329,10 +340,8 @@ impl SendQueueState {
                 if more_psh || self.pending_fins.contains_key(&sid) {
                     self.ensure_in_rr(sid);
                 }
-                // Wake exactly one waiter per freed send slot to eliminate thundering herd.
-                if let Some(w) = self.data_waiters.pop_front() {
-                    w.wake();
-                }
+                // Wake one waiter per freed slot, or all when queue drains empty.
+                self.wake_one_or_all_data_waiters();
                 return Some(OutboundItem {
                     cmd: CMD_PSH,
                     entry: Some(item.entry),
@@ -392,10 +401,7 @@ impl SendQueueState {
         if let Some(w) = self.io_waker.take() {
             w.wake();
         }
-        while let Some(w) = self.ctrl_waiters.pop_front() {
-            w.wake();
-        }
-        while let Some(w) = self.data_waiters.pop_front() {
+        for (_, w) in self.data_waiters.drain() {
             w.wake();
         }
     }
@@ -669,6 +675,9 @@ impl SessionInner {
                 return Err(self.get_error());
             }
             let notified = self.ctrl_space_notify.notified();
+            tokio::pin!(notified);
+            // Register BEFORE checking queue capacity to prevent lost wakeups.
+            notified.as_mut().enable();
             if self.try_enqueue_ctrl(cmd, sid) {
                 return Ok(());
             }
@@ -842,8 +851,14 @@ impl Session {
     /// Waits for the next peer-initiated stream.
     pub async fn accept_stream(&self) -> Result<Stream, SmuxError> {
         let inner = &self.guard.0;
+        if inner.is_closed() {
+            return Err(inner.get_error());
+        }
         let mut rx = self.accept_rx.lock().await;
         let mut shutdown_rx = self.shutdown_rx.clone();
+        if inner.is_closed() || *shutdown_rx.borrow() {
+            return Err(inner.get_error());
+        }
 
         tokio::select! {
             maybe_entry = rx.recv() => match maybe_entry {
@@ -1033,6 +1048,9 @@ impl StreamWriteHalf {
 
 impl Drop for StreamWriteHalf {
     fn drop(&mut self) {
+        if let Ok(mut sq) = self.inner.send_queue.lock() {
+            sq.data_waiters.remove(&self.entry.sid);
+        }
         let _ = self.inner.enqueue_fin(&self.entry);
         self.entry
             .write_half_dropped
@@ -1065,7 +1083,7 @@ impl AsyncWrite for StreamWriteHalf {
                 return Poll::Ready(Err(io::Error::other("smux send queue lock poisoned")));
             };
             if sq.data_frame_count >= this.inner.config.send_queue_capacity {
-                sq.data_waiters.push_back(cx.waker().clone());
+                sq.data_waiters.insert(this.entry.sid, cx.waker().clone());
                 return Poll::Pending;
             }
         }
@@ -1125,9 +1143,10 @@ impl AsyncWrite for StreamWriteHalf {
                 return Poll::Ready(Err(io::Error::other("smux send queue lock poisoned")));
             };
             if sq.data_frame_count >= this.inner.config.send_queue_capacity {
-                sq.data_waiters.push_back(cx.waker().clone());
+                sq.data_waiters.insert(this.entry.sid, cx.waker().clone());
                 return Poll::Pending;
             }
+            sq.data_waiters.remove(&this.entry.sid);
 
             let seq = {
                 let Ok(mut tx) = this.entry.tx.lock() else {
@@ -1138,6 +1157,23 @@ impl AsyncWrite for StreamWriteHalf {
                         io::ErrorKind::BrokenPipe,
                         "smux stream write half is closed",
                     )));
+                }
+                if this.inner.config.version == Version::V2 {
+                    let inflight = tx.num_written.wrapping_sub(tx.peer_consumed) as i32;
+                    if inflight < 0 {
+                        return Poll::Ready(Err(SmuxError::ConsumedMoreThanSent.into()));
+                    }
+                    let win = (tx.peer_window as i32).wrapping_sub(inflight);
+                    if win <= 0 {
+                        tx.write_waker = Some(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                    if take > usize::try_from(win).unwrap_or(0) {
+                        // Window shrank between check and enqueue, but win > 0: self-wake
+                        // so the next poll shrinks `take` to `win` instead of deadlocking.
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
                 }
                 tx.queued_seq = tx.queued_seq.wrapping_add(1);
                 tx.num_written = tx
@@ -1409,6 +1445,10 @@ fn process_complete_frame(
             };
             if try_push_psh(inner, &entry, &data) {
                 Ok(None)
+            } else if inner.config.version == Version::V2 {
+                // In smux v2, peer MUST obey our advertised cmdUPD window.
+                inner.fail_with("smux v2 receive window exceeded".to_string());
+                Err(())
             } else {
                 Ok(Some((entry, data)))
             }
@@ -1428,9 +1468,19 @@ fn process_complete_frame(
                 return Err(());
             };
             let upd = UpdPayload::decode(upd_raw);
+            if upd.window > i32::MAX as u32 {
+                inner.fail_with("cmdUPD window exceeds i32::MAX".to_string());
+                return Err(());
+            }
             if let Some(entry) = inner.get_stream(hdr.sid)
                 && let Ok(mut tx) = entry.tx.lock()
             {
+                let consumed_delta = upd.consumed.wrapping_sub(tx.peer_consumed) as i32;
+                if consumed_delta < 0 {
+                    drop(tx);
+                    inner.fail_with("cmdUPD consumed rolled back".to_string());
+                    return Err(());
+                }
                 let inflight = tx.num_written.wrapping_sub(upd.consumed) as i32;
                 if inflight < 0 {
                     drop(tx);
@@ -1453,25 +1503,23 @@ fn process_complete_frame(
     }
 }
 
-fn mark_item_flushed(item: &OutboundItem) {
-    if (item.cmd == CMD_PSH || item.cmd == CMD_FIN)
-        && item.seq > 0
-        && let Some(entry) = item.entry.as_ref()
-        && let Ok(mut tx) = entry.tx.lock()
-    {
-        if item.seq > tx.flushed_seq {
-            tx.flushed_seq = item.seq;
-        }
-        if tx.flushed_seq >= tx.queued_seq
-            && let Some(w) = tx.flush_waker.take()
-        {
-            w.wake();
-        }
-        if let Some(fin_seq) = tx.fin_seq
-            && tx.flushed_seq >= fin_seq
-            && let Some(w) = tx.shutdown_waker.take()
-        {
-            w.wake();
+fn mark_pending_flushed(pending: &mut HashMap<u32, (Arc<StreamEntry>, u64)>) {
+    for (_, (entry, seq)) in pending.drain() {
+        if let Ok(mut tx) = entry.tx.lock() {
+            if seq > tx.flushed_seq {
+                tx.flushed_seq = seq;
+            }
+            if tx.flushed_seq >= tx.queued_seq
+                && let Some(w) = tx.flush_waker.take()
+            {
+                w.wake();
+            }
+            if let Some(fin_seq) = tx.fin_seq
+                && tx.flushed_seq >= fin_seq
+                && let Some(w) = tx.shutdown_waker.take()
+            {
+                w.wake();
+            }
         }
     }
 }
@@ -1503,20 +1551,48 @@ async fn io_loop<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut out_batch: VecDeque<OutboundItem> = VecDeque::with_capacity(SEND_BATCH_MAX);
     let mut in_flight: Option<OutboundItem> = None;
+    let mut pending_flush: HashMap<u32, (Arc<StreamEntry>, u64)> = HashMap::new();
     let mut wrote_since_flush = false;
+    let mut frames_since_flush = 0usize;
     let mut queue_empty = true;
+    let mut shutting_down = false;
+    let mut shutdown_timer: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
     let shutdown_check = shutdown_rx.clone();
     let mut shutdown_wait = Box::pin(shutdown_rx.changed());
 
     poll_fn(|cx: &mut Context<'_>| -> Poll<()> {
-        if *shutdown_check.borrow() || inner.is_closed() {
-            let _ = Pin::new(&mut stream).poll_shutdown(cx);
-            return Poll::Ready(());
+        if !shutting_down
+            && (*shutdown_check.borrow()
+                || inner.is_closed()
+                || shutdown_wait.as_mut().poll(cx).is_ready())
+        {
+            shutting_down = true;
+            shutdown_timer = Some(Box::pin(tokio::time::sleep(Duration::from_secs(2))));
         }
-        if shutdown_wait.as_mut().poll(cx).is_ready() {
-            let _ = Pin::new(&mut stream).poll_shutdown(cx);
-            return Poll::Ready(());
+
+        if shutting_down {
+            // Bounded best-effort flush + shutdown so WsStream/TlsStream close_notify
+            // is not dropped when `Poll::Pending` occurs on teardown.
+            if let Some(timer) = shutdown_timer.as_mut()
+                && timer.as_mut().poll(cx).is_ready()
+            {
+                return Poll::Ready(());
+            }
+            if wrote_since_flush {
+                match Pin::new(&mut stream).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {
+                        wrote_since_flush = false;
+                        mark_pending_flushed(&mut pending_flush);
+                    }
+                    Poll::Ready(Err(_)) => return Poll::Ready(()),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            return match Pin::new(&mut stream).poll_shutdown(cx) {
+                Poll::Ready(_) => Poll::Ready(()),
+                Poll::Pending => Poll::Pending,
+            };
         }
 
         // ---- WRITE PATH (always runs, never blocked by rx backpressure) ----
@@ -1561,9 +1637,22 @@ async fn io_loop<S: AsyncRead + AsyncWrite + Unpin>(
                     item.frame.advance(n);
                     if item.frame.is_empty() {
                         wrote_since_flush = true;
+                        frames_since_flush = frames_since_flush.saturating_add(1);
                         writes_this_poll = writes_this_poll.saturating_add(1);
-                        if let Some(done_item) = in_flight.take() {
-                            mark_item_flushed(&done_item);
+                        if let Some(done_item) = in_flight.take()
+                            && (done_item.cmd == CMD_PSH || done_item.cmd == CMD_FIN)
+                            && done_item.seq > 0
+                            && let Some(entry) = done_item.entry
+                        {
+                            let sid = entry.sid;
+                            pending_flush
+                                .entry(sid)
+                                .and_modify(|(_, max_seq)| {
+                                    if done_item.seq > *max_seq {
+                                        *max_seq = done_item.seq;
+                                    }
+                                })
+                                .or_insert((entry, done_item.seq));
                         }
                     }
                 }
@@ -1579,13 +1668,15 @@ async fn io_loop<S: AsyncRead + AsyncWrite + Unpin>(
         }
 
         if in_flight.is_none() && !write_blocked {
-            if !out_batch.is_empty() || !queue_empty {
-                // More frames pending; yield fairly after MAX_WRITE_FRAMES_PER_POLL.
-                cx.waker().wake_by_ref();
-            } else if wrote_since_flush {
+            let idle_flush = out_batch.is_empty() && queue_empty;
+            let periodic_flush =
+                writes_this_poll >= MAX_WRITE_FRAMES_PER_POLL || frames_since_flush >= MAX_WRITE_FRAMES_PER_POLL;
+            if wrote_since_flush && (idle_flush || periodic_flush) {
                 match Pin::new(&mut stream).poll_flush(cx) {
                     Poll::Ready(Ok(())) => {
                         wrote_since_flush = false;
+                        frames_since_flush = 0;
+                        mark_pending_flushed(&mut pending_flush);
                     }
                     Poll::Ready(Err(e)) => {
                         inner.fail_with(format!("socket flush error: {e}"));
@@ -1593,6 +1684,10 @@ async fn io_loop<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     Poll::Pending => {}
                 }
+            }
+            if !out_batch.is_empty() || !queue_empty {
+                // More frames pending; yield fairly after MAX_WRITE_FRAMES_PER_POLL.
+                cx.waker().wake_by_ref();
             }
         }
 
@@ -1715,16 +1810,38 @@ async fn io_loop<S: AsyncRead + AsyncWrite + Unpin>(
                 }
 
                 let payload_len = usize::from(hdr.length);
-                if hdr.cmd == CMD_PSH && payload_len > inner.config.max_stream_buffer {
-                    inner.fail_with(format!(
-                        "cmdPSH length {payload_len} exceeds max_stream_buffer {}",
-                        inner.config.max_stream_buffer
-                    ));
-                    return Poll::Ready(());
-                }
-                if hdr.cmd == CMD_UPD && payload_len != CMD_UPD_SIZE {
-                    inner.fail_with("cmdUPD payload must be 8 bytes".to_string());
-                    return Poll::Ready(());
+                match hdr.cmd {
+                    CMD_SYN | CMD_FIN | CMD_NOP if payload_len != 0 => {
+                        inner.fail_with(format!(
+                            "smux control cmd {} must have zero length (got {payload_len})",
+                            hdr.cmd
+                        ));
+                        return Poll::Ready(());
+                    }
+                    CMD_UPD => {
+                        if inner.config.version != Version::V2 {
+                            inner.fail_with("cmdUPD is only valid in smux v2".to_string());
+                            return Poll::Ready(());
+                        }
+                        if payload_len != CMD_UPD_SIZE {
+                            inner.fail_with("cmdUPD payload must be 8 bytes".to_string());
+                            return Poll::Ready(());
+                        }
+                    }
+                    CMD_PSH => {
+                        if payload_len > inner.config.max_stream_buffer {
+                            inner.fail_with(format!(
+                                "cmdPSH length {payload_len} exceeds max_stream_buffer {}",
+                                inner.config.max_stream_buffer
+                            ));
+                            return Poll::Ready(());
+                        }
+                    }
+                    CMD_SYN | CMD_FIN | CMD_NOP => {}
+                    other => {
+                        inner.fail_with(format!("unknown smux command: {other}"));
+                        return Poll::Ready(());
+                    }
                 }
 
                 let total_frame = HEADER_SIZE.saturating_add(payload_len);
@@ -1796,6 +1913,8 @@ async fn keepalive_loop(inner: Arc<SessionInner>, mut shutdown_rx: watch::Receiv
 
     let mut ping_delay = jitter_interval(interval, jitter, &mut rng);
     let mut timeout_timer = tokio::time::interval(timeout);
+    let max_stall_grace = timeout.saturating_mul(10);
+    let mut stalled_since: Option<tokio::time::Instant> = None;
     // Skip immediate first tick.
     timeout_timer.tick().await;
 
@@ -1821,6 +1940,15 @@ async fn keepalive_loop(inner: Arc<SessionInner>, mut shutdown_rx: watch::Receiv
                         inner.fail_with(SmuxError::KeepAliveTimeout.to_string());
                         return;
                     }
+                    // Allow bounded stall grace in v1 (prevents zombie sessions forever
+                    // while preserving normal single-stream backpressure tolerance).
+                    let since = *stalled_since.get_or_insert_with(tokio::time::Instant::now);
+                    if since.elapsed() >= max_stall_grace {
+                        inner.fail_with(SmuxError::KeepAliveTimeout.to_string());
+                        return;
+                    }
+                } else {
+                    stalled_since = None;
                 }
             }
             _ = shutdown_rx.changed() => return,
