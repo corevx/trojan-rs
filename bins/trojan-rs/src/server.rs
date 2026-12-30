@@ -226,6 +226,7 @@ pub async fn start_server(
         }
         tls_opts.handshake_timeout = handshake_timeout;
         tls_opts.cert_check_rate = Duration::from_secs(cfg.ssl.cert_check_rate.max(1));
+        tls_opts.reuse_session = cfg.ssl.reuse_session.unwrap_or(true);
 
         let (tls_cfg, resolver) = build_server_config(&tls_opts)?;
         let reload_task = resolver.spawn_reloader(tls_opts.cert_check_rate, shutdown_rx.clone());
@@ -619,6 +620,21 @@ where
     }
 }
 
+async fn connect_target_addr(target: &TargetAddr) -> io::Result<TcpStream> {
+    match &target.addr {
+        trojan_proto::Address::Ipv4(v4) => {
+            TcpStream::connect(SocketAddr::new(IpAddr::V4(*v4), target.port)).await
+        }
+        trojan_proto::Address::Ipv6(v6) => {
+            TcpStream::connect(SocketAddr::new(IpAddr::V6(*v6), target.port)).await
+        }
+        trojan_proto::Address::Domain(d) => {
+            let host_port = format_host_port(d, target.port);
+            TcpStream::connect(host_port).await
+        }
+    }
+}
+
 async fn handle_connect<S>(
     stream: S,
     peer: SocketAddr,
@@ -627,17 +643,19 @@ async fn handle_connect<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let target = target_addr_to_string(&req.target);
-    let upstream = match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&target))
-        .await
+    let upstream = match tokio::time::timeout(
+        Duration::from_secs(10),
+        connect_target_addr(&req.target),
+    )
+    .await
     {
         Ok(Ok(s)) => s,
         Ok(Err(err)) => {
-            tracing::debug!(peer = %peer, target = %target, error = %err, "connect dial failed");
+            tracing::debug!(peer = %peer, target = %target_addr_to_string(&req.target), error = %err, "connect dial failed");
             return;
         }
         Err(_) => {
-            tracing::debug!(peer = %peer, target = %target, "connect dial timed out");
+            tracing::debug!(peer = %peer, target = %target_addr_to_string(&req.target), "connect dial timed out");
             return;
         }
     };
@@ -759,9 +777,8 @@ async fn handle_mux_session<S>(
                 tracing::debug!(user = %hp, cmd = ?cmd, "unsupported simplesocks cmd in mux");
                 return;
             }
-            let dest = target_addr_to_string(&target);
             if let Ok(Ok(upstream)) =
-                tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&dest)).await
+                tokio::time::timeout(Duration::from_secs(10), connect_target_addr(&target)).await
             {
                 let _ = upstream.set_nodelay(true);
                 let (sr, sw) = s.into_split();

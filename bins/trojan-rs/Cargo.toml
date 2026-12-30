@@ -34,6 +34,9 @@ trojan-proto.workspace = true
 ws-lite.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
 [dev-dependencies]
 base64.workspace = true
 rcgen.workspace = true

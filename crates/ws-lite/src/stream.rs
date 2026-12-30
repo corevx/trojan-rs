@@ -391,20 +391,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
     }
 
     fn poll_read_more(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        let mut scratch = [0u8; 8192];
-        let mut rb = ReadBuf::new(&mut scratch);
-        match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
-            Poll::Ready(Ok(())) => {
-                let filled = rb.filled();
-                let n = filled.len();
-                if n > 0 {
-                    self.read_buf.extend_from_slice(filled);
-                }
-                Poll::Ready(Ok(n))
-            }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
+        if self.read_buf.capacity().saturating_sub(self.read_buf.len()) < 16 * 1024 {
+            self.read_buf.reserve(READ_CHUNK_SIZE);
         }
+        tokio_util::io::poll_read_buf(Pin::new(&mut self.inner), cx, &mut self.read_buf)
     }
 }
 

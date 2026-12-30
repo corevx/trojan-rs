@@ -141,7 +141,8 @@ pub fn compute_accept_key(key: &str) -> String {
 
 /// Applies RFC 6455 XOR masking in place starting at byte phase `pos & 3`.
 ///
-/// Uses word-aligned XOR chunks with zero unsafe code and zero indexing.
+/// Uses 64-bit (8-byte) and 32-byte unrolled chunks so LLVM auto-vectorizes to
+/// AVX2/SSE2/NEON with zero unsafe code and zero indexing.
 #[inline]
 pub(crate) fn mask_xor(payload: &mut [u8], key: [u8; 4], pos: usize) {
     let phase = pos & 3;
@@ -155,17 +156,29 @@ pub(crate) fn mask_xor(payload: &mut [u8], key: [u8; 4], pos: usize) {
             _ => [k3, k0, k1, k2],
         }
     };
-    let mask_u32 = u32::from_ne_bytes(rotated);
+    let [r0, r1, r2, r3] = rotated;
+    let mask_u64 = u64::from_ne_bytes([r0, r1, r2, r3, r0, r1, r2, r3]);
 
-    let mut chunks = payload.chunks_exact_mut(4);
-    for chunk in &mut chunks {
-        if let Ok(arr) = <&mut [u8; 4]>::try_from(&mut *chunk) {
-            let val = u32::from_ne_bytes(*arr) ^ mask_u32;
+    let mut chunks32 = payload.chunks_exact_mut(32);
+    for block in &mut chunks32 {
+        for word in block.chunks_exact_mut(8) {
+            if let Ok(arr) = <&mut [u8; 8]>::try_from(word) {
+                let val = u64::from_ne_bytes(*arr) ^ mask_u64;
+                *arr = val.to_ne_bytes();
+            }
+        }
+    }
+    let mut chunks8 = chunks32.into_remainder().chunks_exact_mut(8);
+    for word in &mut chunks8 {
+        if let Ok(arr) = <&mut [u8; 8]>::try_from(word) {
+            let val = u64::from_ne_bytes(*arr) ^ mask_u64;
             *arr = val.to_ne_bytes();
         }
     }
-    let rem = chunks.into_remainder();
-    for (byte, mask_byte) in rem.iter_mut().zip(rotated.iter()) {
-        *byte ^= *mask_byte;
+    let rem = chunks8.into_remainder();
+    for (i, byte) in rem.iter_mut().enumerate() {
+        if let Some(&mask_byte) = rotated.get(i & 3) {
+            *byte ^= mask_byte;
+        }
     }
 }

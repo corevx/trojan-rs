@@ -34,6 +34,7 @@ pub struct ServerTlsOptions {
     pub expected_sni: Option<String>,
     pub cert_check_rate: Duration,
     pub handshake_timeout: Duration,
+    pub reuse_session: bool,
 }
 
 impl ServerTlsOptions {
@@ -47,6 +48,7 @@ impl ServerTlsOptions {
             expected_sni: None,
             cert_check_rate: Duration::from_secs(30),
             handshake_timeout: Duration::from_secs(30),
+            reuse_session: true,
         }
     }
 }
@@ -77,6 +79,11 @@ pub fn build_server_config(
 
     if !opts.alpn.is_empty() {
         config.alpn_protocols = opts.alpn.clone();
+    }
+    if opts.reuse_session {
+        config.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
+    } else {
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     }
 
     Ok((Arc::new(config), resolver))

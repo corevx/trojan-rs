@@ -90,11 +90,31 @@ Measured on a dedicated Linux `x86_64` benchmark host (`Linux 5.15.0-171-generic
 - **Reference Go binary**: `Trojan-Go v1.5.1-hotfix` (`34d1d242ed9a7d1f38e102fa78ddab27d5c96f06`, `CGO_ENABLED=0 amd64`, `19M`, `sha256=c2ea300d85456c5057862b52588d381465a7438b7e52f9a1522e90430b3c4bae`)
 - **Methodology**: Same Go load generator (`ClientSessionCache: nil`, every connection performs a full TLS handshake) and identical `127.0.0.1` echo/sink/HTTP fallback upstreams.
 
-### Hot-Path Optimizations (`b669c4d`)
+### Hot-Path Optimizations (`b669c4d` → Round 2)
 
-1. **TLS/demux single-read & lock-split cert resolver** (`transport-tls`): single-read `accept_tls_or_fallback` (`512B`) and `demux_http_or_trojan` (`64B`); `HotReloadCertResolver` separates `active_key: RwLock<Arc<CertifiedKey>>` from `snapshot: Mutex<FileSnapshot>` + `generation: AtomicU64`.
-2. **Lock-free duplex `smux-shaped`**: FIFO `VecDeque<Waker>` (`pop_front()` wakes 1 waiter), native `Stream::into_split() -> (StreamReadHalf, StreamWriteHalf)`, reusable `BytesMut` + `rd_scratch` zero-copy `recv_loop`, `pop_batch(16)` + single-task lock-free duplex `io_loop` (removes `BiLock` contention on `TlsStream`, write path drains even when `rx` is stalled).
-3. **Accept & relay path** (`bins/trojan-rs`): `listen(4096)` + dedicated OS accept thread (`current_thread` Tokio `enable_io` runtime dispatching `std::net::TcpStream` via `main_handle.spawn`), `event_interval(31)` / `global_queue_interval(31)`, `64 KiB` relay buffers, lock-free `into_split()` across `handle_connect`, `handle_mux_session`, `reverse_accept_loop`, and client `accept_task`.
+1. **Round 1 (`b669c4d`)**: single-read `accept_tls_or_fallback` / `demux_http_or_trojan`, lock-split `HotReloadCertResolver`, lock-free duplex `smux-shaped` `io_loop` + `into_split()`, dedicated OS accept thread (`listen(4096)`), `64 KiB` relay buffers.
+2. **Round 2 (Zero-Copy + Lockless Wakeup + `mimalloc` + Fat LTO)**:
+   - **`smux-shaped`**: replaced `rd_scratch` double-copy with direct `tokio_util::io::poll_read_buf` into `BytesMut`; pre-encoded `[8B hdr | payload]` frames outside the global `send_queue` mutex + stack-encoded `EncodedFrame::Inline` for `SYN`/`FIN`/`NOP`/`UPD` (zero heap allocation for control/window updates, zero `write_buf` copy in `io_loop`); replaced per-batch `Box::pin(Notify::notified_owned)` with an inline `io_waker: Option<Waker>` under `send_queue`.
+   - **Connect & Relay (`bins/trojan-rs`)**: single-task lock-free duplex `relay_stream_and_split` (eliminates `tokio::io::split` `BiLock` on `TlsStream`), adaptive `8 KiB → 64 KiB` relay buffers (cuts short-connection memory churn by 8×), zero-alloc `SocketAddr` dial for IPv4/IPv6 targets.
+   - **`ws-lite` & `transport-tls`**: direct `64 KiB` `poll_read_buf` in `WsStream`, 32-byte unrolled `u64` `mask_xor` (auto-vectorized), `ServerSessionMemoryCache(4096)` wired to `ssl.reuse-session`.
+   - **Allocator & Build**: `mimalloc` global allocator on `target_env = "musl"` + `lto = "fat"` (static musl binary shrunk `7.0 MiB → 6.8 MiB`, `sha256=c144bdff501d13ac92bbcedb778a4bbe595d5fbfb1f4144592ca30cfb920135a`).
+
+### Round 2 Side-by-Side Verification (`b669c4d` vs Round 2 on `rain`, same run)
+
+| Metric | Round 1 (`b669c4d`, `7.0M`) | Round 2 (`6.8M`) | Change |
+|---|---:|---:|---|
+| D1 C1000 (`cap 1024`) `cpu_delta` | `1,700 ms` | **`1,430 ms`** | **-15.9% CPU** |
+| D2 `reverse v1` (`0x04`) single `64 MiB` | `247.09 MB/s` | **`359.06 MB/s`** | **+45.3% throughput** |
+| D2 `reverse v1` (`0x04`) `16×2 MiB` | `220.55 MB/s` | **`338.76 MB/s`** (`cpu 80ms`) | **+53.6% throughput** |
+| D2 `reverse v1` (`0x04`) `64×2 MiB` | `252.82 MB/s` | **`308.50 MB/s`** (`cpu 270ms`) | **+22.0% throughput** |
+| D2 `reverse v1` (`0x04`) HoL `p99` | `29.20 ms` | **`13.24 ms`** | **2.21× lower p99** |
+| D2 `reverse v2` (`0x05`) single `64 MiB` | `201.23 MB/s` (`cpu 220ms`) | **`294.59 MB/s`** (`cpu 160ms`) | **+46.4% throughput, -27% CPU** |
+| D2 `reverse v2` (`0x05`) `64×2 MiB` | `236.18 MB/s` (`cpu 430ms`) | **`332.88 MB/s`** (`cpu 280ms`) | **+40.9% throughput, -35% CPU** |
+| D2 `reverse v2` (`0x05`) HoL `p99` | `10.36 ms` (`cpu 240ms`) | **`4.12 ms`** (`max 4.15ms`, `cpu 160ms`) | **2.51× lower p99, -33% CPU** |
+| D3 Attack (`cap 256`) legit `p99` | `197.59 ms` | **`177.98 ms`** (`80/80`, `60/60`) | **-9.9% p99** |
+| D4 3000-conn storm `cps` / `cpu` | `911.6` / `5,100 ms` | **`1,050.0`** (`PURGE_DELAY=0`) / **`4,340 ms`** | **+15.2% cps, -14.9% CPU**, zero FD leak (`14→14`) |
+
+*Trade-off note*: `mimalloc` retains freed arena pages briefly after large bursts for reuse (higher post-burst RSS than `mallocng`); setting `MIMALLOC_PURGE_DELAY=0` keeps settled RSS low (`6.7 MiB` after 3000-conn storm) while delivering `1,050 conn/s`. M1–M5 same-config compatibility re-verified on `rain` (`full-compat-report-20261230-v2.txt`): **`PASS=40`, `DIFF=2`, `FAIL=0`**.
 
 ### Before (`1b68bcc`) vs After (`b669c4d`) Summary
 
