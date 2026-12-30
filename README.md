@@ -1,6 +1,9 @@
 # trojan-rs
 
-Protocol-compatible Rust implementation of `trojan-go` (`v1.1.0` + `v1.5.1` Tier 1 baseline), designed as a standalone sibling repository to `trojan-go` (Go V1 engine) and `frpbin` (`tg-ops`).
+Protocol-compatible Rust implementation of `trojan-go` (`v1.1.0` + `v1.5.1` Tier 1 baseline), designed as the successor engine to `corevx/trojan-go-next` (Go V1, deprecated at `v1.5.1`).
+
+- **Repository**: [https://github.com/corevx/trojan-rs](https://github.com/corevx/trojan-rs)
+- **Documentation**: [https://corevx.github.io/trojan-rs/](https://corevx.github.io/trojan-rs/)
 
 ## Dual-Repo Relationship (`trojan-go` V1 vs `trojan-rs` V2)
 
@@ -81,9 +84,9 @@ Verified matrix (all containers and temporary Docker network are removed via `tr
 
 ## Performance & Stress Benchmark (Linux `x86_64`)
 
-Measured on `rain` (`Linux 5.15.0-171-generic x86_64`, `Intel(R) Xeon(R) Gold 6148 CPU @ 2.40GHz`, 4 vCPU, `15Gi` RAM / `4.1Gi` available, `ulimit -n 65535`, loopback `127.0.0.1`). Raw unedited reports:
-- **Optimized (`b669c4d`)**: `rain:/home/ubuntu/trojan-rs-test/bench-report-20261230-opt.txt` (`trojan-rs 0.1.0`, `x86_64-unknown-linux-musl` static-pie, `aws-lc-rs`, **`7.0M`**, `sha256=a70c53725cbb9e13173d034b440d0d15286435eaf9f522606f71231c0460f9f9`)
-- **Baseline (`1b68bcc`)**: `rain:/home/ubuntu/trojan-rs-test/bench-report-20261230.txt` (`trojan-rs 0.1.0`, `6.8M`)
+Measured on a dedicated Linux `x86_64` benchmark host (`Linux 5.15.0-171-generic x86_64`, `Intel(R) Xeon(R) Gold 6148 CPU @ 2.40GHz`, 4 vCPU, `15Gi` RAM / `4.1Gi` available, `ulimit -n 65535`, loopback `127.0.0.1`). Raw report IDs:
+- **Optimized (`b669c4d`)**: `bench-report-20261230-opt.txt` (`trojan-rs 0.1.0`, `x86_64-unknown-linux-musl` static-pie, `aws-lc-rs`, **`7.0M`**, `sha256=a70c53725cbb9e13173d034b440d0d15286435eaf9f522606f71231c0460f9f9`)
+- **Baseline (`1b68bcc`)**: `bench-report-20261230.txt` (`trojan-rs 0.1.0`, `6.8M`)
 - **Reference Go binary**: `Trojan-Go v1.5.1-hotfix` (`34d1d242ed9a7d1f38e102fa78ddab27d5c96f06`, `CGO_ENABLED=0 amd64`, `19M`, `sha256=c2ea300d85456c5057862b52588d381465a7438b7e52f9a1522e90430b3c4bae`)
 - **Methodology**: Same Go load generator (`ClientSessionCache: nil`, every connection performs a full TLS handshake) and identical `127.0.0.1` echo/sink/HTTP fallback upstreams.
 
@@ -110,7 +113,7 @@ Measured on `rain` (`Linux 5.15.0-171-generic x86_64`, `Intel(R) Xeon(R) Gold 61
 | D3 `rs-cap-1024` legit `p99` | `160.17 ms` | `285.58 ms` | `253.45 ms` | Slightly higher (still `80/80`, `60/60`, `cpu 450ms`) |
 | D4 `rs` 3000-conn storm `cps` / `cpu` | `779.7` / `4,850 ms` | `770.6` / `5,070 ms` | `639.9` / `8,490 ms` | Flat, zero leak (`fds 15→17→15`) |
 
-*Honesty note on host variance & trade-offs*: In the optimized run, `go` single-stream Connect (`475.11 → 346.60 MB/s`), `rs` single-stream Connect (`594.37 → 389.21 MB/s`), and `go` `reverse` (`208.87 → 116.29 MB/s` single, `185.42 → 119.21 MB/s` 64c) were all lower than the earlier baseline run, indicating modest run-to-run host jitter on `rain`; same-run comparisons above are therefore side-by-side. Under the dedicated accept thread + `listen(4096)`, `rs-cap-1024` drains sockets eagerly so peak FDs/RSS at C1000 rose modestly (`1,768 → 1,974` FDs, `40,036 → 45,108 kB` peak RSS, still below Go's `48,540 kB`), and `rs-default-256` rejects excess burst handshakes faster (`273/727` at C1000 vs `521/479`).
+*Honesty note on host variance & trade-offs*: In the optimized run, `go` single-stream Connect (`475.11 → 346.60 MB/s`), `rs` single-stream Connect (`594.37 → 389.21 MB/s`), and `go` `reverse` (`208.87 → 116.29 MB/s` single, `185.42 → 119.21 MB/s` 64c) were all lower than the earlier baseline run, indicating modest run-to-run host jitter; same-run comparisons above are therefore side-by-side. Under the dedicated accept thread + `listen(4096)`, `rs-cap-1024` drains sockets eagerly so peak FDs/RSS at C1000 rose modestly (`1,768 → 1,974` FDs, `40,036 → 45,108 kB` peak RSS, still below Go's `48,540 kB`), and `rs-default-256` rejects excess burst handshakes faster (`273/727` at C1000 vs `521/479`).
 
 ### 1. TLS Connect Concurrency Ladder (C64 → C1000, 4 KiB echo, `hold=600ms`) — Optimized Run
 
@@ -163,9 +166,9 @@ Go's `redirector.go` truncates most fallback HTTP responses upon client TCP half
 
 ## Same-Config Full-Feature Compatibility Matrix (`M1–M5`)
 
-Verified on `rain` (`Linux 5.15.0-171-generic x86_64`, `127.0.0.1:37300–37329`) by launching both `trojan-go v1.5.1-hotfix` (`c2ea300d...`) and `trojan-rs 0.1.0` with **byte-for-byte identical** YAML/JSON configuration files via `scripts/full-compat-test.sh`.
-- Initial report (`8a09c28`, `3136f08a...`): `rain:/home/ubuntu/trojan-rs-test/full-compat-report-20261230.txt` (**`PASS=40`, `DIFF=2`, `FAIL=0`**)
-- Post-optimization re-verification (`b669c4d`, `a70c5372...`): `rain:/home/ubuntu/trojan-rs-test/full-compat-report-20261230-opt.txt` (**`PASS=40`, `DIFF=2`, `FAIL=0`**, zero regression)
+Verified on Linux `x86_64` (`127.0.0.1:37300–37329`) by launching both `trojan-go v1.5.1-hotfix` (`c2ea300d...`) and `trojan-rs 0.1.0` with **byte-for-byte identical** YAML/JSON configuration files via `scripts/full-compat-test.sh`.
+- Initial report (`8a09c28`, `3136f08a...`): `full-compat-report-20261230.txt` (**`PASS=40`, `DIFF=2`, `FAIL=0`**)
+- Post-optimization re-verification (`b669c4d`, `a70c5372...`): `full-compat-report-20261230-opt.txt` (**`PASS=40`, `DIFF=2`, `FAIL=0`**, zero regression)
 
 ### Config Compatibility Additions (`bins/trojan-rs`)
 
