@@ -1,0 +1,58 @@
+name: Auto Bump & Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: Semantic Bump & Tag
+    runs-on: ubuntu-latest
+    # Skip bot release bump commits to prevent infinite recursion.
+    if: ${{ !startsWith(github.event.head_commit.message, 'chore(release):') }}
+    steps:
+      - name: Checkout main with full history
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Compute bump and update Cargo manifests
+        id: bump
+        shell: bash
+        run: |
+          python3 scripts/auto-bump-release.py --apply --notes-file /tmp/release-notes.md
+
+      - name: Commit version bump, tag and dispatch release build
+        if: steps.bump.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW_TAG: ${{ steps.bump.outputs.tag }}
+          NEW_VERSION: ${{ steps.bump.outputs.version }}
+          BUMP_LEVEL: ${{ steps.bump.outputs.bump }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add Cargo.toml Cargo.lock
+          git commit -m "chore(release): ${NEW_TAG} (${BUMP_LEVEL}) [skip ci]"
+          git tag -a "${NEW_TAG}" -F /tmp/release-notes.md
+
+          git push origin HEAD:main
+          git push origin "${NEW_TAG}"
+
+          # Trigger release workflow explicitly because pushes made with GITHUB_TOKEN
+          # do not trigger other `on: push: tags:` workflows.
+          gh workflow run release.yml -f tag="${NEW_TAG}"
