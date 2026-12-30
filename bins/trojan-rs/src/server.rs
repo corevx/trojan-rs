@@ -140,7 +140,7 @@ pub async fn start_server(
     let state = Arc::new(ServerState {
         auth: Arc::new(auth),
         registry: Arc::clone(&registry),
-        ip_quota: Arc::new(IpQuotaTracker::new(0)),
+        ip_quota: Arc::new(IpQuotaTracker::new(cfg.ip_limit)),
         handshake_sem: Arc::new(Semaphore::new(cfg.max_handshake_concurrency)),
         fallback_sem: Arc::new(Semaphore::new(cfg.max_fallback_concurrency)),
         handshake_timeout,

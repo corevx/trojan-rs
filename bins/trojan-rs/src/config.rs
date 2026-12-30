@@ -115,10 +115,21 @@ pub struct AppConfig {
     #[serde(alias = "handshake-timeout-secs", alias = "handshake_timeout_secs")]
     pub handshake_timeout_secs: u64,
 
+    /// Optional global per-user distinct IP limit (0 = unlimited, matching trojan-go default).
+    #[serde(alias = "ip-limit", alias = "ip_limit")]
+    pub ip_limit: usize,
+
     pub ssl: SslConfig,
     pub websocket: WebsocketConfig,
+    #[serde(alias = "transport-plugin")]
+    pub transport_plugin: TransportPluginConfig,
+    pub mux: MuxConfig,
     pub reverse: ReverseConfig,
     pub shaping: ShapingConfig,
+
+    /// Tier 3 section names recognized and safely ignored (for drop-in trojan-go config compat).
+    #[serde(skip)]
+    pub ignored_sections: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -134,10 +145,14 @@ impl Default for AppConfig {
             max_handshake_concurrency: 256,
             max_fallback_concurrency: 256,
             handshake_timeout_secs: 30,
+            ip_limit: 0,
             ssl: SslConfig::default(),
             websocket: WebsocketConfig::default(),
+            transport_plugin: TransportPluginConfig::default(),
+            mux: MuxConfig::default(),
             reverse: ReverseConfig::default(),
             shaping: ShapingConfig::default(),
+            ignored_sections: Vec::new(),
         }
     }
 }
@@ -187,6 +202,15 @@ pub struct SslConfig {
     pub cert_check_rate: u64,
     #[serde(alias = "min-tls-version")]
     pub min_tls_version: String,
+    #[serde(alias = "reuse-session")]
+    pub reuse_session: Option<bool>,
+    pub cipher: String,
+    #[serde(alias = "prefer-server-cipher")]
+    pub prefer_server_cipher: Option<bool>,
+    pub curves: String,
+    pub fingerprint: String,
+    #[serde(alias = "key-log")]
+    pub key_log: String,
 }
 
 impl Default for SslConfig {
@@ -205,6 +229,12 @@ impl Default for SslConfig {
             cert_pin_sha256: String::new(),
             cert_check_rate: 60,
             min_tls_version: String::new(),
+            reuse_session: None,
+            cipher: String::new(),
+            prefer_server_cipher: None,
+            curves: String::new(),
+            fingerprint: String::new(),
+            key_log: String::new(),
         }
     }
 }
@@ -214,6 +244,7 @@ impl Default for SslConfig {
 pub struct WebsocketConfig {
     pub enabled: bool,
     pub path: String,
+    #[serde(alias = "hostname")]
     pub host: String,
     /// When true:
     /// - In `client` or `cascade` mode: use plain HTTP Upgrade (no TLS).
@@ -339,7 +370,7 @@ pub struct ReverseUserConfig {
     /// Optional label when parsed from a map.
     pub name: Option<String>,
     pub password: SecretField,
-    #[serde(alias = "allow-ports")]
+    #[serde(alias = "allow-ports", deserialize_with = "deserialize_allow_ports")]
     pub allow_ports: Vec<String>,
     #[serde(alias = "bind-host")]
     pub bind_host: String,
@@ -372,6 +403,33 @@ pub struct ForwardConfig {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
+pub struct TransportPluginConfig {
+    pub enabled: bool,
+    #[serde(rename = "type")]
+    pub plugin_type: String,
+    pub command: String,
+    pub option: String,
+    pub arg: Vec<String>,
+    pub env: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct MuxConfig {
+    pub enabled: bool,
+    #[serde(alias = "idle-timeout")]
+    pub idle_timeout: u64,
+    pub concurrency: usize,
+    #[serde(alias = "frame-min")]
+    pub frame_min: usize,
+    #[serde(alias = "frame-max")]
+    pub frame_max: usize,
+    #[serde(alias = "keepalive-jitter")]
+    pub keepalive_jitter: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct ShapingConfig {
     #[serde(alias = "frame-min")]
     pub frame_min: usize,
@@ -379,6 +437,30 @@ pub struct ShapingConfig {
     pub frame_max: usize,
     #[serde(alias = "keepalive-jitter")]
     pub keepalive_jitter: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PortEntryRepr {
+    Str(String),
+    Num(u16),
+}
+
+fn deserialize_allow_ports<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Vec<PortEntryRepr>>::deserialize(deserializer)?;
+    Ok(match opt {
+        None => Vec::new(),
+        Some(items) => items
+            .into_iter()
+            .map(|item| match item {
+                PortEntryRepr::Str(s) => s,
+                PortEntryRepr::Num(n) => n.to_string(),
+            })
+            .collect(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -431,26 +513,56 @@ impl AppConfig {
 
     pub fn from_yaml_str(s: &str) -> Result<Self, ConfigError> {
         let mut cfg: AppConfig = serde_yaml::from_str(s)?;
+        if let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str::<serde_yaml::Value>(s) {
+            cfg.ignored_sections = collect_ignored_sections(
+                map.keys().filter_map(|k| k.as_str()),
+            );
+        }
         cfg.normalize();
         Ok(cfg)
     }
 
     pub fn from_json_str(s: &str) -> Result<Self, ConfigError> {
         let mut cfg: AppConfig = serde_json::from_str(s)?;
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(s) {
+            cfg.ignored_sections = collect_ignored_sections(map.keys().map(String::as_str));
+        }
         cfg.normalize();
         Ok(cfg)
     }
 
     fn normalize(&mut self) {
-        // Merge trojan-go `reverse.frame-*` into top-level `shaping` if top-level is unset.
-        if self.shaping.frame_min == 0 && self.reverse.frame_min > 0 {
-            self.shaping.frame_min = self.reverse.frame_min;
+        // Support trojan-go `transport-plugin: { enabled: true, type: plaintext }` as ws_plain.
+        if self.transport_plugin.enabled
+            && self
+                .transport_plugin
+                .plugin_type
+                .eq_ignore_ascii_case("plaintext")
+        {
+            self.websocket.plain = true;
+            self.websocket.enabled = false;
         }
-        if self.shaping.frame_max == 0 && self.reverse.frame_max > 0 {
-            self.shaping.frame_max = self.reverse.frame_max;
+        // Merge trojan-go `reverse.frame-*` and `mux.frame-*` into top-level `shaping` if unset.
+        if self.shaping.frame_min == 0 {
+            if self.reverse.frame_min > 0 {
+                self.shaping.frame_min = self.reverse.frame_min;
+            } else if self.mux.frame_min > 0 {
+                self.shaping.frame_min = self.mux.frame_min;
+            }
         }
-        if self.shaping.keepalive_jitter == 0.0 && self.reverse.keepalive_jitter > 0.0 {
-            self.shaping.keepalive_jitter = self.reverse.keepalive_jitter;
+        if self.shaping.frame_max == 0 {
+            if self.reverse.frame_max > 0 {
+                self.shaping.frame_max = self.reverse.frame_max;
+            } else if self.mux.frame_max > 0 {
+                self.shaping.frame_max = self.mux.frame_max;
+            }
+        }
+        if self.shaping.keepalive_jitter == 0.0 {
+            if self.reverse.keepalive_jitter > 0.0 {
+                self.shaping.keepalive_jitter = self.reverse.keepalive_jitter;
+            } else if self.mux.keepalive_jitter > 0.0 {
+                self.shaping.keepalive_jitter = self.mux.keepalive_jitter;
+            }
         }
         if self.reverse.default_bind_host.is_empty() {
             self.reverse.default_bind_host = "127.0.0.1".to_string();
@@ -649,6 +761,32 @@ impl AppConfig {
     }
 }
 
+const IGNORED_TIER3_SECTIONS: &[&str] = &[
+    "router",
+    "mysql",
+    "api",
+    "shadowsocks",
+    "shadowtls",
+    "reality",
+    "forward_proxy",
+    "forward-proxy",
+    "tcp",
+    "metrics",
+    "log_file",
+    "log-file",
+];
+
+fn collect_ignored_sections<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut found = Vec::new();
+    for k in keys {
+        if IGNORED_TIER3_SECTIONS.contains(&k) && !found.iter().any(|s| s == k) {
+            found.push(k.to_owned());
+        }
+    }
+    found.sort();
+    found
+}
+
 /// Parse allow-ports entries (`"27061-27099"` or `"27061"`).
 pub fn parse_port_ranges(entries: &[String]) -> Result<Vec<(u16, u16)>, ConfigError> {
     let mut ranges = Vec::with_capacity(entries.len());
@@ -762,5 +900,58 @@ websocket:
     fn reject_invalid_port_range() {
         let entries = vec!["27099-27061".to_string()];
         assert!(parse_port_ranges(&entries).is_err());
+    }
+
+    #[test]
+    fn parse_full_trojan_go_compat_fields() {
+        let yaml = r#"
+run-type: server
+local-addr: 127.0.0.1
+local-port: 37305
+log-level: 1
+ip-limit: 2
+password:
+  - pw1
+transport-plugin:
+  enabled: true
+  type: plaintext
+websocket:
+  enabled: true
+  hostname: ws.example.com
+  path: /ws
+mux:
+  enabled: true
+  idle-timeout: 30
+  concurrency: 8
+  frame-min: 2048
+  frame-max: 8192
+  keepalive-jitter: 0.15
+reverse:
+  enabled: true
+  users:
+    - password: pw1
+      allow-ports: [27061, "27062-27065"]
+      max-listeners: 2
+ssl:
+  reuse-session: true
+  fingerprint: chrome
+router:
+  enabled: true
+api:
+  enabled: true
+mysql:
+  enabled: false
+"#;
+        let cfg = AppConfig::from_yaml_str(yaml).unwrap_or_else(|e| panic!("parse failed: {e}"));
+        assert!(cfg.websocket.plain);
+        assert!(!cfg.websocket.enabled);
+        assert_eq!(cfg.websocket.host, "ws.example.com");
+        assert_eq!(cfg.ip_limit, 2);
+        assert_eq!(cfg.shaping.frame_min, 2048);
+        assert_eq!(cfg.shaping.frame_max, 8192);
+        assert!((cfg.shaping.keepalive_jitter - 0.15).abs() < 1e-6);
+        assert_eq!(cfg.reverse.users.first().map(|u| u.allow_ports.clone()).unwrap_or_default(), vec!["27061", "27062-27065"]);
+        assert_eq!(cfg.ignored_sections, vec!["api", "mysql", "router"]);
+        assert!(cfg.validate().is_ok());
     }
 }

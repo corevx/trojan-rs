@@ -54,6 +54,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     init_tracing(&cfg, args.log_level.as_deref());
+    if !cfg.ignored_sections.is_empty() {
+        tracing::warn!(
+            sections = ?cfg.ignored_sections,
+            "ignoring unsupported Tier 3 trojan-go config sections"
+        );
+    }
     tracing::info!(
         run_type = ?cfg.run_type,
         version = env!("CARGO_PKG_VERSION"),
