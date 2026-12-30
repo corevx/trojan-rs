@@ -14,6 +14,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Optional mirror override for restricted networks (e.g. sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/).
 ARG CARGO_MIRROR=""
 RUN if [ -n "${CARGO_MIRROR}" ]; then \
+        case "${CARGO_MIRROR}" in \
+            sparse+https://*|https://*) ;; \
+            *) echo "ERROR: CARGO_MIRROR must use https:// or sparse+https://" >&2; exit 1 ;; \
+        esac; \
+        if printf '%s' "${CARGO_MIRROR}" | LC_ALL=C grep -qE "[\"'[:space:][:cntrl:]]"; then \
+            echo "ERROR: CARGO_MIRROR contains illegal quote, whitespace, or control character" >&2; exit 1; \
+        fi; \
         mkdir -p "${CARGO_HOME:-/usr/local/cargo}"; \
         printf '[source.crates-io]\nreplace-with = "mirror"\n\n[source.mirror]\nregistry = "%s"\n' "${CARGO_MIRROR}" \
             > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
@@ -27,7 +34,7 @@ COPY crates ./crates
 COPY bins ./bins
 
 ARG CARGO_FEATURES=""
-RUN if [ -n "${CARGO_FEATURES}" ]; then \
+RUN set -f; if [ -n "${CARGO_FEATURES}" ]; then \
         cargo build --release --locked -p trojan-rs ${CARGO_FEATURES}; \
     else \
         cargo build --release --locked -p trojan-rs; \
@@ -43,12 +50,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /src/target/release/trojan-rs /usr/local/bin/trojan-rs
 
-RUN mkdir -p /etc/trojan-rs && chown -R trojan:trojan /etc/trojan-rs
+RUN mkdir -p /etc/trojan-rs && chown -R root:trojan /etc/trojan-rs && chmod 0750 /etc/trojan-rs
 
 USER trojan
 WORKDIR /etc/trojan-rs
 
 EXPOSE 443 27100
+
+STOPSIGNAL SIGTERM
 
 ENTRYPOINT ["/usr/local/bin/trojan-rs"]
 CMD ["-c", "/etc/trojan-rs/config.yaml"]
