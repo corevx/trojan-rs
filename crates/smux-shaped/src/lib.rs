@@ -30,7 +30,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 pub use frame::{CMD_FIN, CMD_NOP, CMD_PSH, CMD_SYN, CMD_UPD, CMD_UPD_SIZE, Frame, HEADER_SIZE, UpdPayload};
-pub use session::{Session, Stream};
+pub use session::{Session, Stream, StreamReadHalf, StreamWriteHalf};
 
 /// Initial peer window assumed by smux v2 before the first `cmdUPD`.
 pub const INITIAL_PEER_WINDOW: usize = 262_144;

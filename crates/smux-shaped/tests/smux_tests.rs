@@ -579,3 +579,103 @@ async fn v1_stalled_stream_does_not_trigger_keepalive_timeout() -> TestResult {
     srv.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn into_split_lock_free_concurrent_half_close_and_drop() -> TestResult {
+    for version in [Version::V1, Version::V2] {
+        let (c_io, s_io) = duplex(64 * 1024);
+        let cli = Session::client(c_io, no_keepalive_cfg(version))?;
+        let srv = Session::server(s_io, no_keepalive_cfg(version))?;
+
+        let srv_task = tokio::spawn(async move {
+            let st = srv.accept_stream().await?;
+            let (mut r, mut w) = st.into_split();
+            let mut req = Vec::new();
+            r.read_to_end(&mut req).await?;
+            assert_eq!(req.len(), 128 * 1024);
+            // Reverse write after peer dropped its write half.
+            w.write_all(&req).await?;
+            w.shutdown().await?;
+            Ok::<Session, Box<dyn std::error::Error + Send + Sync>>(srv)
+        });
+
+        let st = cli.open_stream().await?;
+        let (mut r, mut w) = st.into_split();
+        assert_eq!(r.id(), w.id());
+        assert_eq!(r.version(), version);
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i & 0xFF) as u8).collect();
+        let write_buf = payload.clone();
+        let wt = tokio::spawn(async move {
+            w.write_all(&write_buf).await?;
+            // Drop write half directly (must send FIN without closing read half).
+            drop(w);
+            Ok::<(), io::Error>(())
+        });
+
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).await?;
+        wt.await??;
+        assert_eq!(got, payload);
+        drop(r);
+
+        let srv = srv_task.await??;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(cli.num_streams(), 0);
+        assert_eq!(srv.num_streams(), 0);
+        cli.close().await;
+        srv.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_rx_stream_does_not_block_outbound_writes() -> TestResult {
+    let (c_io, s_io) = duplex(64 * 1024);
+    let small_cfg = Config {
+        version: Version::V1,
+        keepalive_disabled: true,
+        max_frame_size: 4096,
+        max_stream_buffer: 8192,
+        max_receive_buffer: 256 * 1024,
+        ..Default::default()
+    };
+
+    let cli = Session::client(c_io, small_cfg.clone())?;
+    let srv = Session::server(s_io, small_cfg)?;
+
+    let mut cst1 = cli.open_stream().await?;
+    let mut sst1 = srv.accept_stream().await?;
+    let mut cst2 = cli.open_stream().await?;
+    let mut sst2 = srv.accept_stream().await?;
+
+    // Saturate sst1's 8 KiB rx buffer without reading so srv's io_loop parks on rx.
+    let fill = vec![0xAAu8; 24 * 1024];
+    let fill_task = tokio::spawn(async move {
+        cst1.write_all(&fill).await?;
+        cst1.shutdown().await?;
+        Ok::<(Vec<u8>, smux_shaped::Stream), io::Error>((fill, cst1))
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // While srv's read path is parked on sst1, srv MUST still write freely on sst2!
+    let msg = b"outbound-while-rx-stalled";
+    tokio::time::timeout(Duration::from_secs(2), async {
+        sst2.write_all(msg).await?;
+        sst2.flush().await?;
+        let mut recv = vec![0u8; msg.len()];
+        cst2.read_exact(&mut recv).await?;
+        assert_eq!(&recv, msg);
+        Ok::<(), io::Error>(())
+    })
+    .await??;
+
+    // Now drain sst1 and verify zero data loss.
+    let mut got = Vec::new();
+    sst1.read_to_end(&mut got).await?;
+    let (want, _cst1) = fill_task.await??;
+    assert_eq!(got, want);
+
+    cli.close().await;
+    srv.close().await;
+    Ok(())
+}

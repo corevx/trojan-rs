@@ -8,7 +8,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 use secrecy::SecretString;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 
@@ -29,7 +29,10 @@ use trojan_proto::{
 use ws_lite::{ServerConfig as WsServerConfig, ServerHandshakeOutcome, accept_with_preread};
 
 use crate::config::{AppConfig, ConfigError};
-use crate::util::{format_host_port, relay_bidirectional, safe_hash_prefix, wait_shutdown};
+use crate::util::{
+    format_host_port, relay_split_bidirectional, relay_stream_and_split, safe_hash_prefix,
+    wait_shutdown,
+};
 
 /// Handle for an active server instance (used by CLI and integration tests).
 pub struct RunningServer {
@@ -182,14 +185,25 @@ pub async fn start_server(
     let primary_is_plain_ws = cfg.websocket.plain && cfg.websocket.plain_port == 0;
 
     if primary_is_plain_ws {
-        let listener = TcpListener::bind(primary_addr).await?;
+        let listener = bind_high_backlog_listener(primary_addr)?;
         let bound = listener.local_addr()?;
         plain_ws_addr = Some(bound);
         tracing::info!(addr = %bound, path = %cfg.websocket.normalized_path(), "listening (ws_plain)");
         let st = Arc::clone(&state);
-        tasks.push(tokio::spawn(async move {
-            accept_loop_plain_ws(listener, st).await;
-        }));
+        tasks.push(spawn_dedicated_accept_thread(
+            "accept-ws",
+            listener,
+            tokio::runtime::Handle::current(),
+            shutdown_rx.clone(),
+            move |std_stream, peer, handle| {
+                let st_conn = Arc::clone(&st);
+                handle.spawn(async move {
+                    if let Ok(stream) = TcpStream::from_std(std_stream) {
+                        handle_plain_ws_conn(stream, peer, st_conn).await;
+                    }
+                });
+            },
+        )?);
     } else {
         let min_version = match cfg.ssl.min_tls_version.as_str() {
             "1.3" | "tls1.3" | "TLS1.3" => TlsMinVersion::Tls13,
@@ -219,7 +233,7 @@ pub async fn start_server(
         cert_resolver = Some(resolver);
 
         let acceptor = TlsAcceptor::from(tls_cfg);
-        let listener = TcpListener::bind(primary_addr).await?;
+        let listener = bind_high_backlog_listener(primary_addr)?;
         let bound = listener.local_addr()?;
         tls_addr = Some(bound);
         tracing::info!(
@@ -229,12 +243,24 @@ pub async fn start_server(
             "listening (tls)"
         );
         let st = Arc::clone(&state);
-        tasks.push(tokio::spawn(async move {
-            accept_loop_tls(listener, acceptor, st).await;
-        }));
+        tasks.push(spawn_dedicated_accept_thread(
+            "accept-tls",
+            listener,
+            tokio::runtime::Handle::current(),
+            shutdown_rx.clone(),
+            move |std_stream, peer, handle| {
+                let st_conn = Arc::clone(&st);
+                let acc = acceptor.clone();
+                handle.spawn(async move {
+                    if let Ok(stream) = TcpStream::from_std(std_stream) {
+                        handle_tls_conn(stream, peer, acc, st_conn).await;
+                    }
+                });
+            },
+        )?);
 
         if let Some(ws_addr) = cfg.plain_ws_listen_addr()? {
-            let ws_listener = TcpListener::bind(ws_addr).await?;
+            let ws_listener = bind_high_backlog_listener(ws_addr)?;
             let ws_bound = ws_listener.local_addr()?;
             plain_ws_addr = Some(ws_bound);
             tracing::info!(
@@ -243,9 +269,20 @@ pub async fn start_server(
                 "listening (ws_plain, shared PortRegistry)"
             );
             let st = Arc::clone(&state);
-            tasks.push(tokio::spawn(async move {
-                accept_loop_plain_ws(ws_listener, st).await;
-            }));
+            tasks.push(spawn_dedicated_accept_thread(
+                "accept-ws",
+                ws_listener,
+                tokio::runtime::Handle::current(),
+                shutdown_rx.clone(),
+                move |std_stream, peer, handle| {
+                    let st_conn = Arc::clone(&st);
+                    handle.spawn(async move {
+                        if let Ok(stream) = TcpStream::from_std(std_stream) {
+                            handle_plain_ws_conn(stream, peer, st_conn).await;
+                        }
+                    });
+                },
+            )?);
         }
     }
 
@@ -276,51 +313,86 @@ pub fn _check_config_addr(cfg: &AppConfig) -> Result<SocketAddr, ConfigError> {
     cfg.listen_addr()
 }
 
-async fn accept_loop_tls(listener: TcpListener, acceptor: TlsAcceptor, state: Arc<ServerState>) {
-    let mut shutdown = state.shutdown_rx.clone();
-    loop {
-        let accepted = tokio::select! {
-            res = listener.accept() => res,
-            _ = wait_shutdown(&mut shutdown) => return,
-        };
-        let (stream, peer) = match accepted {
-            Ok(pair) => pair,
-            Err(err) => {
-                tracing::warn!(error = %err, "tls accept error");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-        let _ = stream.set_nodelay(true);
-        let st = Arc::clone(&state);
-        let acc = acceptor.clone();
-        tokio::spawn(async move {
-            handle_tls_conn(stream, peer, acc, st).await;
-        });
-    }
+const ACCEPT_BACKLOG: u32 = 4096;
+
+/// Bind a TCP listener with `SO_REUSEADDR` and a high listen backlog (`4096`)
+/// to prevent SYN-queue drops under burst TLS waves (C256–C1000+).
+fn bind_high_backlog_listener(addr: SocketAddr) -> io::Result<TcpListener> {
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(ACCEPT_BACKLOG)
 }
 
-async fn accept_loop_plain_ws(listener: TcpListener, state: Arc<ServerState>) {
-    let mut shutdown = state.shutdown_rx.clone();
-    loop {
-        let accepted = tokio::select! {
-            res = listener.accept() => res,
-            _ = wait_shutdown(&mut shutdown) => return,
-        };
-        let (stream, peer) = match accepted {
-            Ok(pair) => pair,
-            Err(err) => {
-                tracing::warn!(error = %err, "ws_plain accept error");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-        let _ = stream.set_nodelay(true);
-        let st = Arc::clone(&state);
-        tokio::spawn(async move {
-            handle_plain_ws_conn(stream, peer, st).await;
-        });
-    }
+/// Run `listener.accept()` on a dedicated single-thread OS accept runtime so
+/// CPU-heavy TLS handshakes on the main workers can never starve `accept()`.
+/// Exits immediately on `shutdown_rx` and drops the listener cleanly.
+fn spawn_dedicated_accept_thread<F>(
+    thread_name: &'static str,
+    listener: TcpListener,
+    main_handle: tokio::runtime::Handle,
+    mut shutdown_rx: watch::Receiver<bool>,
+    dispatch: F,
+) -> io::Result<tokio::task::JoinHandle<()>>
+where
+    F: Fn(std::net::TcpStream, SocketAddr, &tokio::runtime::Handle) + Send + 'static,
+{
+    let std_listener = listener.into_std()?;
+    std_listener.set_nonblocking(true)?;
+
+    let join = std::thread::Builder::new()
+        .name(thread_name.to_owned())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    tracing::error!(thread = thread_name, error = %err, "accept runtime init failed");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let listener = match TcpListener::from_std(std_listener) {
+                    Ok(l) => l,
+                    Err(err) => {
+                        tracing::error!(thread = thread_name, error = %err, "accept listener wrap failed");
+                        return;
+                    }
+                };
+                loop {
+                    let accepted = tokio::select! {
+                        res = listener.accept() => res,
+                        _ = wait_shutdown(&mut shutdown_rx) => return,
+                    };
+                    let (stream, peer) = match accepted {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::warn!(thread = thread_name, error = %err, "accept error");
+                            tokio::select! {
+                                _ = wait_shutdown(&mut shutdown_rx) => return,
+                                _ = async {
+                                    std::thread::sleep(Duration::from_millis(20));
+                                } => continue,
+                            }
+                        }
+                    };
+                    if let Ok(std_stream) = stream.into_std() {
+                        let _ = std_stream.set_nonblocking(true);
+                        let _ = std_stream.set_nodelay(true);
+                        dispatch(std_stream, peer, &main_handle);
+                    }
+                }
+            });
+        })?;
+
+    Ok(tokio::task::spawn_blocking(move || {
+        let _ = join.join();
+    }))
 }
 
 async fn handle_tls_conn(
@@ -570,7 +642,8 @@ async fn handle_connect<S>(
         }
     };
     let _ = upstream.set_nodelay(true);
-    let _ = relay_bidirectional(stream, upstream, None, state.shutdown_rx.clone()).await;
+    let (ur, uw) = upstream.into_split();
+    let _ = relay_stream_and_split(stream, ur, uw, None, state.shutdown_rx.clone()).await;
 }
 
 async fn handle_udp_associate<S>(
@@ -691,7 +764,9 @@ async fn handle_mux_session<S>(
                 tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&dest)).await
             {
                 let _ = upstream.set_nodelay(true);
-                let _ = relay_bidirectional(s, upstream, None, st.shutdown_rx.clone()).await;
+                let (sr, sw) = s.into_split();
+                let (ur, uw) = upstream.into_split();
+                let _ = relay_split_bidirectional(sr, sw, ur, uw, None, st.shutdown_rx.clone()).await;
             }
         });
     }
@@ -994,7 +1069,9 @@ async fn reverse_accept_loop(
         let shut = dead_rx.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = relay_bidirectional(visitor, stream, stream_idle, shut).await;
+            let (vr, vw) = visitor.into_split();
+            let (sr, sw) = stream.into_split();
+            let _ = relay_split_bidirectional(vr, vw, sr, sw, stream_idle, shut).await;
         });
     }
     drop(listener);
@@ -1018,10 +1095,11 @@ async fn read_frame_opt_timeout<R: tokio::io::AsyncRead + Unpin>(
 }
 
 async fn bind_tcp_with_preempt_retry(addr: &str, was_preempted: bool) -> io::Result<TcpListener> {
+    let parsed: SocketAddr = addr.parse().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let attempts = if was_preempted { 25 } else { 1 };
     let mut last_err = io::Error::new(io::ErrorKind::AddrInUse, "bind failed");
     for i in 0..attempts {
-        match TcpListener::bind(addr).await {
+        match bind_high_backlog_listener(parsed) {
             Ok(l) => return Ok(l),
             Err(e) if e.kind() == io::ErrorKind::AddrInUse && i + 1 < attempts => {
                 last_err = e;

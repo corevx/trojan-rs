@@ -4,28 +4,30 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 
+const RELAY_BUF_SIZE: usize = 64 * 1024;
+
 /// Return at most the first 8 bytes of a hex hash for safe logging.
 /// Never log the full 56-byte Trojan hash.
 pub fn safe_hash_prefix(hash: &str) -> &str {
     hash.get(..8).unwrap_or(hash)
 }
 
-/// Relay bytes bidirectionally between `a` and `b`, preserving TCP half-close
-/// (`shutdown()` on the peer writer when one side hits EOF).
-/// Optionally enforces a per-direction idle timeout and a shutdown watch channel.
-pub async fn relay_bidirectional<A, B>(
-    mut a: A,
-    mut b: B,
+/// Relay bytes bidirectionally between already-split halves (zero `BiLock` overhead),
+/// preserving TCP half-close (`shutdown()` on the peer writer when one side hits EOF).
+pub async fn relay_split_bidirectional<AR, AW, BR, BW>(
+    mut ar: AR,
+    mut aw: AW,
+    mut br: BR,
+    mut bw: BW,
     idle_timeout: Option<Duration>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<(u64, u64)>
 where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
+    AR: AsyncRead + Unpin,
+    AW: AsyncWrite + Unpin,
+    BR: AsyncRead + Unpin,
+    BW: AsyncWrite + Unpin,
 {
-    let (mut ar, mut aw) = tokio::io::split(&mut a);
-    let (mut br, mut bw) = tokio::io::split(&mut b);
-
     let a_to_b = copy_with_idle_and_shutdown(&mut ar, &mut bw, idle_timeout, shutdown.clone());
     let b_to_a = copy_with_idle_and_shutdown(&mut br, &mut aw, idle_timeout, shutdown.clone());
 
@@ -44,6 +46,41 @@ where
     }
 }
 
+/// Relay bytes bidirectionally between `a` and `b`, preserving TCP half-close
+/// (`shutdown()` on the peer writer when one side hits EOF).
+/// Optionally enforces a per-direction idle timeout and a shutdown watch channel.
+pub async fn relay_bidirectional<A, B>(
+    mut a: A,
+    mut b: B,
+    idle_timeout: Option<Duration>,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (ar, aw) = tokio::io::split(&mut a);
+    let (br, bw) = tokio::io::split(&mut b);
+    relay_split_bidirectional(ar, aw, br, bw, idle_timeout, shutdown).await
+}
+
+/// Relay bytes bidirectionally between a generic stream `a` and a split-capable pair `(br, bw)`.
+pub async fn relay_stream_and_split<A, BR, BW>(
+    mut a: A,
+    br: BR,
+    bw: BW,
+    idle_timeout: Option<Duration>,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    BR: AsyncRead + Unpin,
+    BW: AsyncWrite + Unpin,
+{
+    let (ar, aw) = tokio::io::split(&mut a);
+    relay_split_bidirectional(ar, aw, br, bw, idle_timeout, shutdown).await
+}
+
 async fn copy_with_idle_and_shutdown<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -54,7 +91,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; 32 * 1024];
+    let mut buf = vec![0u8; RELAY_BUF_SIZE];
     let mut total: u64 = 0;
 
     loop {

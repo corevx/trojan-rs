@@ -18,7 +18,7 @@ use ws_lite::{ClientConfig as WsClientConfig, connect as ws_connect};
 
 use crate::config::AppConfig;
 use crate::server::build_smux_config;
-use crate::util::{format_host_port, relay_bidirectional, safe_hash_prefix, wait_shutdown};
+use crate::util::{format_host_port, relay_split_bidirectional, safe_hash_prefix, wait_shutdown};
 
 /// Type-erased async stream so TLS / WSS / `ws_plain` share the same reverse client logic.
 trait DynStream: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -331,7 +331,9 @@ pub async fn run_reverse_forward_once(
                         return;
                     };
                     let _ = outbound.set_nodelay(true);
-                    let _ = relay_bidirectional(stream, outbound, stream_idle, stream_shut).await;
+                    let (sr, sw) = stream.into_split();
+                    let (or, ow) = outbound.into_split();
+                    let _ = relay_split_bidirectional(sr, sw, or, ow, stream_idle, stream_shut).await;
                 });
             }
             let _ = dtx.send(true);

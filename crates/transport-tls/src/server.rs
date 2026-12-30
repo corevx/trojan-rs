@@ -180,16 +180,16 @@ pub async fn accept_tls_or_fallback<S: AsyncRead + AsyncWrite + Unpin>(
     acceptor: &TlsAcceptor,
     handshake_timeout: Duration,
 ) -> Result<OuterDemux<S>, TlsError> {
-    let mut prefix = Vec::with_capacity(5);
-    let mut byte = [0u8; 1];
+    let mut prefix = Vec::new();
+    let mut buf = [0u8; 512];
     let sniff_res = tokio::time::timeout(handshake_timeout, async {
         while prefix.len() < 3 {
-            let n = stream.read(&mut byte).await?;
+            let n = stream.read(&mut buf).await?;
             if n == 0 {
                 return Ok::<bool, io::Error>(false);
             }
-            if let Some(&b) = byte.first() {
-                prefix.push(b);
+            if let Some(chunk) = buf.get(..n) {
+                prefix.extend_from_slice(chunk);
             }
             if !looks_like_tls_client_hello(&prefix) {
                 return Ok(true);
@@ -272,12 +272,12 @@ pub async fn demux_http_or_trojan<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     timeout: Duration,
 ) -> io::Result<InnerDemux<S>> {
-    let mut prefix = Vec::with_capacity(8);
-    let mut byte = [0u8; 1];
+    let mut prefix = Vec::new();
+    let mut buf = [0u8; 64];
 
     let timed_out_res = tokio::time::timeout(timeout, async {
         while prefix.len() < 8 {
-            let n = stream.read(&mut byte).await?;
+            let n = stream.read(&mut buf).await?;
             if n == 0 {
                 return Ok::<Option<bool>, io::Error>(if prefix.is_empty() {
                     None
@@ -285,8 +285,8 @@ pub async fn demux_http_or_trojan<S: AsyncRead + AsyncWrite + Unpin>(
                     Some(false)
                 });
             }
-            if let Some(&b) = byte.first() {
-                prefix.push(b);
+            if let Some(chunk) = buf.get(..n) {
+                prefix.extend_from_slice(chunk);
             }
             if let Some(is_http) = classify_http_prefix(&prefix) {
                 return Ok(Some(is_http));

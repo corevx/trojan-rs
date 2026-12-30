@@ -1,6 +1,7 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use rustls::crypto::CryptoProvider;
@@ -129,38 +130,34 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
-struct ResolverState {
-    key: Arc<CertifiedKey>,
-    snapshot: FileSnapshot,
-    generation: u64,
-}
-
 /// Thread-safe `ResolvesServerCert` implementation supporting atomic hot-reload
 /// from disk without interrupting established TLS connections.
 ///
-/// If a reloaded file is temporarily invalid or half-written, the previous valid
-/// `CertifiedKey` stays active and an error is logged.
+/// The hot-path `active_key` lock is decoupled from cold-path `snapshot` I/O and
+/// PEM parsing so reloads never block concurrent TLS handshakes. If a reloaded
+/// file is temporarily invalid or half-written, the previous valid `CertifiedKey`
+/// stays active and an error is logged.
 pub struct HotReloadCertResolver {
     cert_path: PathBuf,
     key_path: PathBuf,
     provider: Arc<CryptoProvider>,
     verify_sni: bool,
     expected_sni: Option<String>,
-    state: RwLock<ResolverState>,
+    /// Hot path: read-locked during `resolve()`, write-locked only for an atomic `Arc` swap.
+    active_key: RwLock<Arc<CertifiedKey>>,
+    /// Cold path: guards disk snapshot metadata/digests during periodic reloads.
+    snapshot: Mutex<FileSnapshot>,
+    /// Lock-free reload generation counter.
+    generation: AtomicU64,
 }
 
 impl std::fmt::Debug for HotReloadCertResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let generation = self
-            .state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .generation;
         f.debug_struct("HotReloadCertResolver")
             .field("cert_path", &self.cert_path)
             .field("key_path", &self.key_path)
             .field("verify_sni", &self.verify_sni)
-            .field("generation", &generation)
+            .field("generation", &self.generation.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -200,37 +197,34 @@ impl HotReloadCertResolver {
             provider,
             verify_sni,
             expected_sni,
-            state: RwLock::new(ResolverState {
-                key,
-                snapshot,
-                generation: 1,
-            }),
+            active_key: RwLock::new(key),
+            snapshot: Mutex::new(snapshot),
+            generation: AtomicU64::new(1),
         })
     }
 
     /// Returns the reload generation counter (increments on every successful swap).
     pub fn generation(&self) -> u64 {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .generation
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Returns the SHA-256 hex fingerprint of the currently active leaf certificate.
     pub fn active_leaf_sha256(&self) -> Option<String> {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        state
-            .key
-            .cert
-            .first()
-            .map(|c| cert_sha256_hex(c.as_ref()))
+        let key = self.active_key.read().unwrap_or_else(|e| e.into_inner());
+        key.cert.first().map(|c| cert_sha256_hex(c.as_ref()))
     }
 
     /// Checks disk files for modifications and atomically swaps the certificate if changed.
     ///
     /// Returns `Ok(true)` if a new key pair was installed, `Ok(false)` if unchanged.
-    /// On read/parse error, preserves the currently active certificate.
+    /// On read/parse error, preserves the currently active certificate. Disk I/O and
+    /// PEM parsing run completely outside the hot-path `active_key` lock.
     pub fn reload_if_changed(&self) -> Result<bool, TlsError> {
+        // Hold ONLY the cold-path snapshot mutex across I/O, parsing, and swap so
+        // concurrent reloads are serialized while `resolve()` on `active_key` is
+        // never blocked by disk I/O or PEM parsing.
+        let mut snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+
         let cert_meta = std::fs::metadata(&self.cert_path)?;
         let key_meta = std::fs::metadata(&self.key_path)?;
         let cert_mtime = cert_meta.modified().ok();
@@ -238,15 +232,12 @@ impl HotReloadCertResolver {
         let cert_len = cert_meta.len();
         let key_len = key_meta.len();
 
+        if snapshot.cert_mtime == cert_mtime
+            && snapshot.cert_len == cert_len
+            && snapshot.key_mtime == key_mtime
+            && snapshot.key_len == key_len
         {
-            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-            if state.snapshot.cert_mtime == cert_mtime
-                && state.snapshot.cert_len == cert_len
-                && state.snapshot.key_mtime == key_mtime
-                && state.snapshot.key_len == key_len
-            {
-                return Ok(false);
-            }
+            return Ok(false);
         }
 
         let cert_bytes = std::fs::read(&self.cert_path)?;
@@ -254,18 +245,13 @@ impl HotReloadCertResolver {
         let cert_sha256 = sha256_bytes(&cert_bytes);
         let key_sha256 = sha256_bytes(&key_bytes);
 
-        {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            if state.snapshot.cert_sha256 == cert_sha256
-                && state.snapshot.key_sha256 == key_sha256
-            {
-                // Only metadata (e.g., mtime from touch) changed; advance snapshot without reload.
-                state.snapshot.cert_mtime = cert_mtime;
-                state.snapshot.key_mtime = key_mtime;
-                state.snapshot.cert_len = cert_len;
-                state.snapshot.key_len = key_len;
-                return Ok(false);
-            }
+        if snapshot.cert_sha256 == cert_sha256 && snapshot.key_sha256 == key_sha256 {
+            // Only metadata (e.g., mtime from touch) changed; advance snapshot without reload.
+            snapshot.cert_mtime = cert_mtime;
+            snapshot.key_mtime = key_mtime;
+            snapshot.cert_len = cert_len;
+            snapshot.key_len = key_len;
+            return Ok(false);
         }
 
         let new_key = load_certified_key_from_pem(&cert_bytes, &key_bytes, &self.provider)?;
@@ -276,19 +262,22 @@ impl HotReloadCertResolver {
             .map(|c| cert_sha256_hex(c.as_ref()))
             .unwrap_or_default();
 
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        state.key = new_key;
-        state.generation = state.generation.saturating_add(1);
-        state.snapshot = FileSnapshot {
-            cert_mtime,
-            cert_len,
-            key_mtime,
-            key_len,
-            cert_sha256,
-            key_sha256,
-        };
+        // Swap the active key under a minimal write lock (no I/O, no parsing).
+        {
+            let mut active = self.active_key.write().unwrap_or_else(|e| e.into_inner());
+            *active = new_key;
+        }
+        let new_gen = self.generation.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        snapshot.cert_mtime = cert_mtime;
+        snapshot.cert_len = cert_len;
+        snapshot.key_mtime = key_mtime;
+        snapshot.key_len = key_len;
+        snapshot.cert_sha256 = cert_sha256;
+        snapshot.key_sha256 = key_sha256;
+        drop(snapshot);
+
         tracing::info!(
-            generation = state.generation,
+            generation = new_gen,
             leaf_sha256 = %new_leaf_fp,
             "TLS certificate hot-reloaded"
         );
@@ -346,7 +335,7 @@ impl ResolvesServerCert for HotReloadCertResolver {
                 }
             }
         }
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        Some(Arc::clone(&state.key))
+        let key = self.active_key.read().unwrap_or_else(|e| e.into_inner());
+        Some(Arc::clone(&key))
     }
 }

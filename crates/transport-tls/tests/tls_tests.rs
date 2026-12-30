@@ -244,13 +244,16 @@ async fn non_tls_fallback_and_inner_http_trojan_demux() {
     else {
         panic!("expected Http");
     };
-    assert_eq!(prefix, b"GET ");
-    let mut rest = vec![0u8; 14];
+    assert!(prefix.starts_with(b"GET "));
+    drop(c_http);
+    let mut rest = Vec::new();
     stream
-        .read_exact(&mut rest)
+        .read_to_end(&mut rest)
         .await
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(rest.as_slice(), b"/ws HTTP/1.1\r\n");
+    let mut full_http = prefix;
+    full_http.extend_from_slice(&rest);
+    assert_eq!(full_http.as_slice(), b"GET /ws HTTP/1.1\r\n");
 
     let (mut c_tr, s_tr) = tokio::io::duplex(1024);
     c_tr.write_all(b"deadbeef")
@@ -329,4 +332,162 @@ async fn relay_half_close_preserves_http_response_after_client_fin() {
     backend_task.await.unwrap_or_else(|e| panic!("{e}"));
     let relay_res = relay_task.await.unwrap_or_else(|e| panic!("{e}"));
     assert!(relay_res.is_ok());
+}
+
+struct ReadCountingStream<S> {
+    inner: S,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ReadCountingStream<S> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let res = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(res, std::task::Poll::Ready(Ok(()))) {
+            this.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        res
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ReadCountingStream<S> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn single_read_sniff_for_tls_and_inner_demux() {
+    let dir = match tempfile::tempdir() {
+        Ok(d) => d,
+        Err(e) => panic!("{e}"),
+    };
+    let cert_path = dir.path().join("cert.pem");
+    let key_path = dir.path().join("key.pem");
+    let (cert_pem, key_pem, pin) = generate_self_signed(vec!["localhost".to_owned()]);
+    std::fs::write(&cert_path, &cert_pem).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(&key_path, &key_pem).unwrap_or_else(|e| panic!("{e}"));
+    let (server_cfg, _) = match build_server_config(&ServerTlsOptions::new(cert_path, key_path)) {
+        Ok(v) => v,
+        Err(e) => panic!("{e}"),
+    };
+    let acceptor = TlsAcceptor::from(server_cfg);
+
+    // 1. Non-TLS HTTP request is captured in a single read syscall.
+    let (mut c_plain, s_plain) = tokio::io::duplex(4096);
+    let reads_plain = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted_plain = ReadCountingStream {
+        inner: s_plain,
+        reads: std::sync::Arc::clone(&reads_plain),
+    };
+    let payload = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    c_plain.write_all(payload).await.unwrap_or_else(|e| panic!("{e}"));
+    let Ok(OuterDemux::NonTls(mut out)) =
+        accept_tls_or_fallback(counted_plain, &acceptor, Duration::from_secs(2)).await
+    else {
+        panic!("expected NonTls");
+    };
+    assert_eq!(reads_plain.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let mut got = vec![0u8; payload.len()];
+    out.read_exact(&mut got).await.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(got.as_slice(), payload);
+
+    // 2. Inner HTTP request is classified in a single read with full payload preserved.
+    let (mut c_http, s_http) = tokio::io::duplex(4096);
+    let reads_http = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted_http = ReadCountingStream {
+        inner: s_http,
+        reads: std::sync::Arc::clone(&reads_http),
+    };
+    let ws_req = b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\r\n";
+    c_http.write_all(ws_req).await.unwrap_or_else(|e| panic!("{e}"));
+    let InnerDemux::Http { prefix, mut stream } =
+        (match demux_http_or_trojan(counted_http, Duration::from_secs(2)).await {
+            Ok(d) => d,
+            Err(e) => panic!("{e}"),
+        })
+    else {
+        panic!("expected Http");
+    };
+    assert_eq!(reads_http.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(prefix.as_slice(), ws_req);
+    drop(c_http);
+    let mut tail = Vec::new();
+    stream.read_to_end(&mut tail).await.unwrap_or_else(|e| panic!("{e}"));
+    assert!(tail.is_empty());
+
+    // 3. Inner Trojan header is classified in a single read with all bytes preserved.
+    let (mut c_tr, s_tr) = tokio::io::duplex(4096);
+    let reads_tr = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted_tr = ReadCountingStream {
+        inner: s_tr,
+        reads: std::sync::Arc::clone(&reads_tr),
+    };
+    let tr_bytes = b"0123456789abcdef0123456789abcdef0123456789abcdef01234567\r\n";
+    c_tr.write_all(tr_bytes).await.unwrap_or_else(|e| panic!("{e}"));
+    let InnerDemux::Trojan { prefix: p2, .. } =
+        (match demux_http_or_trojan(counted_tr, Duration::from_secs(2)).await {
+            Ok(d) => d,
+            Err(e) => panic!("{e}"),
+        })
+    else {
+        panic!("expected Trojan");
+    };
+    assert_eq!(reads_tr.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(p2.as_slice(), tr_bytes);
+
+    // 4. Full TLS handshake completes cleanly when ClientHello is read in one chunk.
+    let mut c_opts = ClientTlsOptions::new("localhost");
+    c_opts.verify_tls = false;
+    c_opts.cert_pin_sha256 = Some(pin);
+    let connector = match TlsClientConnector::new(&c_opts) {
+        Ok(c) => c,
+        Err(e) => panic!("{e}"),
+    };
+    let (ci, si) = tokio::io::duplex(16 * 1024);
+    let srv_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted_si = ReadCountingStream {
+        inner: si,
+        reads: std::sync::Arc::clone(&srv_reads),
+    };
+    let srv_acc = acceptor.clone();
+    let srv_task = tokio::spawn(async move {
+        let Ok(OuterDemux::Tls(mut tls)) =
+            accept_tls_or_fallback(counted_si, &srv_acc, Duration::from_secs(5)).await
+        else {
+            panic!("expected TLS");
+        };
+        let mut buf = [0u8; 2];
+        tls.read_exact(&mut buf).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(&buf, b"OK");
+    });
+    let mut cli_tls = match connector.connect(ci, None).await {
+        Ok(s) => s,
+        Err(e) => panic!("{e}"),
+    };
+    cli_tls.write_all(b"OK").await.unwrap_or_else(|e| panic!("{e}"));
+    cli_tls.flush().await.unwrap_or_else(|e| panic!("{e}"));
+    srv_task.await.unwrap_or_else(|e| panic!("{e}"));
 }
