@@ -7,7 +7,7 @@ Protocol-compatible Rust implementation of `trojan-go` (`v1.1.0` + `v1.5.1` Tier
 
 ## Dual-Repo Relationship (`trojan-go` V1 vs `trojan-rs` V2)
 
-| Dimension | `trojan-go` (`v1.5.1`, Go) | `trojan-rs` (`v0.4.4`, Rust) |
+| Dimension | `trojan-go` (`v1.5.1`, Go) | `trojan-rs` (`v0.5.0`, Rust) |
 |---|---|---|
 | Role | Full proxy ecosystem (uTLS, ShadowTLS v3, REALITY, gRPC, routing, `reverse`) | Minimal, memory-safe Tier 1 core (`server`, `client`, `cascade`, `reverse`) |
 | Safety baseline | Go runtime + `v1.5.1` P0 hotfixes (`AddIP`, hash truncation, WS `WriteBuffers`/race) | `#![forbid(unsafe_code)]`, zero `unwrap`/`expect`/`indexing`, `ZeroizeOnDrop`, `ConstantTimeEq` |
@@ -16,7 +16,7 @@ Protocol-compatible Rust implementation of `trojan-go` (`v1.1.0` + `v1.5.1` Tier
 | Multiplexing | `smux v1` + `frameshape` | `smux-shaped`: `smux v1` (`0x04`) + `v2` (`0x05`) with `ChaCha20Rng` `frameshape`, single-buffer `[8B hdr \| payload]` writes (no 8B TLS record fingerprint) |
 | Anti-probing / Fallback | `RewindConn`, `redirector.go` | 64 KiB `RewindStream`, incremental `HeaderScanner` (`DEAD` vs `GET` parity), 2.5s short sniff window, `relay_half_close` (preserves HTTP response after client FIN), dedicated `fallback_sem` |
 | Config compatibility | `/etc/tg-ops/config.yaml` | Native YAML & JSON (`kebab-case` & `snake_case` aliases, `reverse.users` list or map) |
-| Artifact footprint | `trojan-go:v1.5.1-test` (~53.6 MB Alpine) | `target/release/trojan-rs` (**5.0 MiB** darwin/arm64), `trojan-rs:v0.4.4-test` (~112 MB Debian slim) |
+| Artifact footprint | `trojan-go:v1.5.1-test` (~53.6 MB Alpine) | `target/release/trojan-rs` (**5.0 MiB** darwin/arm64), `trojan-rs:v0.5.0-test` (~112 MB Debian slim) |
 
 > See `trojan-go`'s V2 `README.md` / `README_cn.md` for the full dual-engine evolution diagram and Tier 1/2/3 roadmap.
 
@@ -51,7 +51,7 @@ On environments with a slow git crates.io mirror override, pass `--offline --con
 Build the multi-stage production image (runs as non-root UID `10001`, supports `amd64`/`arm64`):
 
 ```bash
-docker build -t trojan-rs:v0.4.4-test .
+docker build -t trojan-rs:v0.5.0-test .
 ```
 
 Optional build args:
@@ -61,18 +61,18 @@ Optional build args:
 Smoke-check and run with a `/etc/tg-ops/config.yaml`-compatible file:
 
 ```bash
-docker run --rm trojan-rs:v0.4.4-test --version
+docker run --rm trojan-rs:v0.5.0-test --version
 docker run -d --name trojan-rs \
   -p 27100:27100 \
   -v /path/to/config.yaml:/etc/trojan-rs/config.yaml:ro \
   -v /path/to/fullchain.pem:/etc/trojan-rs/cert.pem:ro \
   -v /path/to/privkey.pem:/etc/trojan-rs/key.pem:ro \
-  trojan-rs:v0.4.4-test -c /etc/trojan-rs/config.yaml
+  trojan-rs:v0.5.0-test -c /etc/trojan-rs/config.yaml
 ```
 
 ## Cross-Container Docker Interop Test (`trojan-go` ↔ `trojan-rs`)
 
-Requires both `trojan-rs:v0.4.4-test` and `trojan-go:v1.5.1-test` images locally (override via `RS_IMAGE`, `GO_IMAGE`, `TROJAN_GO_DIR`):
+Requires both `trojan-rs:v0.5.0-test` and `trojan-go:v1.5.1-test` images locally (override via `RS_IMAGE`, `GO_IMAGE`, `TROJAN_GO_DIR`):
 
 ```bash
 ./scripts/docker-interop-test.sh
