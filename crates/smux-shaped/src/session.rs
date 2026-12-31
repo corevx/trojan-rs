@@ -24,6 +24,9 @@ const SHRINK_TARGET_CAPACITY: usize = 64 * 1024;
 const READ_BUFFER_INITIAL: usize = 64 * 1024;
 const CTRL_QUEUE_CAPACITY: usize = 512;
 const CLOSED_SID_WINDOW_CAP: usize = 8192;
+/// SID span corresponding to `CLOSED_SID_WINDOW_CAP` same-parity stream IDs (step 2).
+const CLOSED_SID_WINDOW_SPAN: u32 = (CLOSED_SID_WINDOW_CAP as u32) * 2;
+const DEFAULT_V1_STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_BATCH_MAX: usize = 16;
 const MAX_READ_FRAMES_PER_POLL: usize = 64;
 const MAX_WRITE_FRAMES_PER_POLL: usize = 32;
@@ -65,6 +68,8 @@ impl Drop for ClearFlagOnDrop<'_> {
 struct StreamRxState {
     bufs: VecDeque<Bytes>,
     buffered_bytes: usize,
+    total_received: u64,
+    max_advertised_end: u64,
     remote_fin: bool,
     local_dropped: bool,
     read_waker: Option<Waker>,
@@ -78,6 +83,8 @@ impl StreamRxState {
         Self {
             bufs: VecDeque::new(),
             buffered_bytes: 0,
+            total_received: 0,
+            max_advertised_end: INITIAL_PEER_WINDOW as u64,
             remote_fin: false,
             local_dropped: false,
             read_waker: None,
@@ -411,6 +418,9 @@ struct SessionStreams {
     active: HashMap<u32, Arc<StreamEntry>>,
     closed_sids: HashSet<u32>,
     closed_order: VecDeque<u32>,
+    /// Highest remote SID seen so far; any SID at or below `max_remote_sid - CLOSED_SID_WINDOW_SPAN`
+    /// is unconditionally rejected while allowing small out-of-order bursts from concurrent Go peers.
+    max_remote_sid: u32,
 }
 
 impl SessionStreams {
@@ -419,7 +429,13 @@ impl SessionStreams {
             active: HashMap::new(),
             closed_sids: HashSet::new(),
             closed_order: VecDeque::new(),
+            max_remote_sid: 0,
         }
+    }
+
+    fn is_sid_replayed(&self, sid: u32) -> bool {
+        let floor = self.max_remote_sid.saturating_sub(CLOSED_SID_WINDOW_SPAN);
+        sid <= floor || self.active.contains_key(&sid) || self.closed_sids.contains(&sid)
     }
 
     fn mark_closed(&mut self, sid: u32) {
@@ -442,6 +458,7 @@ struct SessionInner {
     session_active: AtomicBool,
     session_buffered: AtomicU32,
     rx_stream_stalled: AtomicBool,
+    v1_stream_stall_timeout: Duration,
     bucket_notify: Arc<Notify>,
 
     streams: Mutex<SessionStreams>,
@@ -751,6 +768,7 @@ impl Session {
             session_active: AtomicBool::new(false),
             session_buffered: AtomicU32::new(0),
             rx_stream_stalled: AtomicBool::new(false),
+            v1_stream_stall_timeout: DEFAULT_V1_STREAM_STALL_TIMEOUT,
             bucket_notify: Arc::new(Notify::new()),
             streams: Mutex::new(SessionStreams::new()),
             send_queue: Mutex::new(SendQueueState::new()),
@@ -818,10 +836,7 @@ impl Session {
             return Err(SmuxError::GoAway);
         }
 
-        let sid = allocate_sid(inner)?;
-        let entry = Arc::new(StreamEntry::new(sid));
-
-        {
+        let (sid, entry) = {
             let mut streams = inner
                 .streams
                 .lock()
@@ -829,9 +844,12 @@ impl Session {
             if streams.active.len() >= inner.config.max_streams {
                 return Err(SmuxError::MaxStreamsReached(inner.config.max_streams));
             }
+            let sid = allocate_sid(inner)?;
+            let entry = Arc::new(StreamEntry::new(sid));
             // Register before sending SYN so an immediate reply is never dropped.
             streams.active.insert(sid, Arc::clone(&entry));
-        }
+            (sid, entry)
+        };
 
         if let Err(err) = inner.enqueue_ctrl_reliable(CMD_SYN, sid).await {
             inner.remove_stream(sid);
@@ -842,7 +860,12 @@ impl Session {
         if inner.config.version == Version::V2
             && inner.config.max_stream_buffer != INITIAL_PEER_WINDOW
         {
-            inner.queue_upd(sid, 0, inner.config.max_stream_buffer as u32);
+            let window = u32::try_from(inner.config.max_stream_buffer)
+                .unwrap_or(INITIAL_PEER_WINDOW as u32);
+            if let Ok(mut rx) = entry.rx.lock() {
+                rx.max_advertised_end = rx.max_advertised_end.max(u64::from(window));
+            }
+            inner.queue_upd(sid, 0, window);
         }
 
         Ok(Stream::new(Arc::clone(inner), entry))
@@ -989,11 +1012,11 @@ impl AsyncRead for StreamReadHalf {
                         .unwrap_or(1);
                     if rx.incr >= threshold || first_read {
                         rx.incr = 0;
-                        send_upd = Some((
-                            rx.num_read,
-                            u32::try_from(self.inner.config.max_stream_buffer)
-                                .unwrap_or(INITIAL_PEER_WINDOW as u32),
-                        ));
+                        let window = u32::try_from(self.inner.config.max_stream_buffer)
+                            .unwrap_or(INITIAL_PEER_WINDOW as u32);
+                        let end = u64::from(rx.num_read).saturating_add(u64::from(window));
+                        rx.max_advertised_end = rx.max_advertised_end.max(end);
+                        send_upd = Some((rx.num_read, window));
                     }
                 }
             } else {
@@ -1313,26 +1336,66 @@ enum RxPark {
     },
 }
 
-fn try_push_psh(inner: &SessionInner, entry: &Arc<StreamEntry>, data: &Bytes) -> bool {
+enum PushResult {
+    Pushed,
+    Backpressure,
+    WindowExceeded,
+}
+
+fn try_push_psh(inner: &SessionInner, entry: &Arc<StreamEntry>, data: &Bytes) -> PushResult {
     match entry.rx.lock() {
         Ok(mut rx) => {
             if rx.local_dropped {
-                return true;
+                return PushResult::Pushed;
             }
-            if rx.buffered_bytes.saturating_add(data.len()) <= inner.config.max_stream_buffer {
+            let len_u64 = data.len() as u64;
+            if inner.config.version == Version::V2 {
+                let next_total = rx.total_received.saturating_add(len_u64);
+                if next_total > rx.max_advertised_end {
+                    return PushResult::WindowExceeded;
+                }
+                rx.total_received = next_total;
                 rx.buffered_bytes = rx.buffered_bytes.saturating_add(data.len());
                 rx.bufs.push_back(data.clone());
                 inner.add_session_tokens(data.len());
                 if let Some(w) = rx.read_waker.take() {
                     w.wake();
                 }
-                true
+                return PushResult::Pushed;
+            }
+            if rx.buffered_bytes.saturating_add(data.len()) <= inner.config.max_stream_buffer {
+                rx.total_received = rx.total_received.saturating_add(len_u64);
+                rx.buffered_bytes = rx.buffered_bytes.saturating_add(data.len());
+                rx.bufs.push_back(data.clone());
+                inner.add_session_tokens(data.len());
+                if let Some(w) = rx.read_waker.take() {
+                    w.wake();
+                }
+                PushResult::Pushed
             } else {
-                false
+                PushResult::Backpressure
             }
         }
-        Err(_) => true,
+        Err(_) => PushResult::Pushed,
     }
+}
+
+fn drop_stalled_v1_stream(inner: &SessionInner, entry: &Arc<StreamEntry>) {
+    let drained = if let Ok(mut rx) = entry.rx.lock() {
+        rx.local_dropped = true;
+        let bytes = rx.buffered_bytes;
+        rx.bufs.clear();
+        rx.buffered_bytes = 0;
+        rx.drain_notify.notify_waiters();
+        if let Some(w) = rx.read_waker.take() {
+            w.wake();
+        }
+        bytes
+    } else {
+        0
+    };
+    inner.return_session_tokens(drained);
+    let _ = inner.enqueue_reject_fin(entry.sid);
 }
 
 fn process_complete_frame(
@@ -1360,10 +1423,14 @@ fn process_complete_frame(
                 return Err(());
             }
             let syn_result = inner.streams.lock().map(|mut g| {
-                if g.active.contains_key(&hdr.sid) || g.closed_sids.contains(&hdr.sid) {
+                if g.is_sid_replayed(hdr.sid) {
                     return Err(SmuxError::DuplicateStreamId(hdr.sid));
                 }
+                if hdr.sid > g.max_remote_sid {
+                    g.max_remote_sid = hdr.sid;
+                }
                 if g.active.len() >= inner.config.max_streams {
+                    g.mark_closed(hdr.sid);
                     return Ok(None);
                 }
                 let entry = Arc::new(StreamEntry::new(hdr.sid));
@@ -1384,12 +1451,13 @@ fn process_complete_frame(
                     } else if inner.config.version == Version::V2
                         && inner.config.max_stream_buffer != INITIAL_PEER_WINDOW
                     {
-                        inner.queue_upd(
-                            hdr.sid,
-                            0,
-                            u32::try_from(inner.config.max_stream_buffer)
-                                .unwrap_or(INITIAL_PEER_WINDOW as u32),
-                        );
+                        let window = u32::try_from(inner.config.max_stream_buffer)
+                            .unwrap_or(INITIAL_PEER_WINDOW as u32);
+                        if let Ok(mut rx) = entry.rx.lock() {
+                            rx.max_advertised_end =
+                                rx.max_advertised_end.max(u64::from(window));
+                        }
+                        inner.queue_upd(hdr.sid, 0, window);
                     }
                     Ok(None)
                 }
@@ -1443,14 +1511,14 @@ fn process_complete_frame(
                 // Closed/unknown stream: discard payload safely.
                 return Ok(None);
             };
-            if try_push_psh(inner, &entry, &data) {
-                Ok(None)
-            } else if inner.config.version == Version::V2 {
-                // In smux v2, peer MUST obey our advertised cmdUPD window.
-                inner.fail_with("smux v2 receive window exceeded".to_string());
-                Err(())
-            } else {
-                Ok(Some((entry, data)))
+            match try_push_psh(inner, &entry, &data) {
+                PushResult::Pushed => Ok(None),
+                PushResult::WindowExceeded => {
+                    // In smux v2, peer MUST obey our advertised cmdUPD window.
+                    inner.fail_with("smux v2 receive window exceeded".to_string());
+                    Err(())
+                }
+                PushResult::Backpressure => Ok(Some((entry, data))),
             }
         }
 
@@ -1548,6 +1616,7 @@ async fn io_loop<S: AsyncRead + AsyncWrite + Unpin>(
     let mut rd_buf = BytesMut::with_capacity(READ_BUFFER_INITIAL);
     let mut rx_park = RxPark::None;
     let mut rx_park_wait: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>> = None;
+    let mut rx_stream_stall_timer: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
     let mut out_batch: VecDeque<OutboundItem> = VecDeque::with_capacity(SEND_BATCH_MAX);
     let mut in_flight: Option<OutboundItem> = None;
@@ -1698,16 +1767,38 @@ async fn io_loop<S: AsyncRead + AsyncWrite + Unpin>(
             // 1. Resolve any parked frame / session bucket stall before reading more.
             match std::mem::replace(&mut rx_park, RxPark::None) {
                 RxPark::Stream { entry, payload } => {
+                    let stall_expired = {
+                        let timer = rx_stream_stall_timer.get_or_insert_with(|| {
+                            Box::pin(tokio::time::sleep(inner.v1_stream_stall_timeout))
+                        });
+                        timer.as_mut().poll(cx).is_ready()
+                    };
                     if let Some(waiter) = rx_park_wait.as_mut()
                         && let Poll::Pending = waiter.as_mut().poll(cx)
                     {
-                        if !try_push_psh(&inner, &entry, &payload) {
-                            rx_park = RxPark::Stream { entry, payload };
-                            inner.rx_stream_stalled.store(true, Ordering::Release);
-                            break 'rx;
+                        match try_push_psh(&inner, &entry, &payload) {
+                            PushResult::Pushed => {
+                                rx_park_wait = None;
+                                rx_stream_stall_timer = None;
+                                inner.rx_stream_stalled.store(false, Ordering::Release);
+                            }
+                            PushResult::WindowExceeded => {
+                                inner.fail_with("smux v2 receive window exceeded".to_string());
+                                return Poll::Ready(());
+                            }
+                            PushResult::Backpressure => {
+                                if stall_expired {
+                                    drop_stalled_v1_stream(&inner, &entry);
+                                    rx_park_wait = None;
+                                    rx_stream_stall_timer = None;
+                                    inner.rx_stream_stalled.store(false, Ordering::Release);
+                                    continue 'rx;
+                                }
+                                rx_park = RxPark::Stream { entry, payload };
+                                inner.rx_stream_stalled.store(true, Ordering::Release);
+                                break 'rx;
+                            }
                         }
-                        rx_park_wait = None;
-                        inner.rx_stream_stalled.store(false, Ordering::Release);
                     } else {
                         // Prepare notification before checking condition to prevent lost wakeups.
                         let notify = entry
@@ -1718,21 +1809,38 @@ async fn io_loop<S: AsyncRead + AsyncWrite + Unpin>(
                         if let Some(n) = notify {
                             let mut waiter = Box::pin(n.notified_owned());
                             waiter.as_mut().enable();
-                            if try_push_psh(&inner, &entry, &payload) {
-                                rx_park_wait = None;
-                                inner.rx_stream_stalled.store(false, Ordering::Release);
-                            } else if let Poll::Ready(()) = waiter.as_mut().poll(cx) {
-                                rx_park = RxPark::Stream { entry, payload };
-                                rx_park_wait = None;
-                                continue 'rx;
-                            } else {
-                                rx_park = RxPark::Stream { entry, payload };
-                                rx_park_wait = Some(waiter);
-                                inner.rx_stream_stalled.store(true, Ordering::Release);
-                                break 'rx;
+                            match try_push_psh(&inner, &entry, &payload) {
+                                PushResult::Pushed => {
+                                    rx_park_wait = None;
+                                    rx_stream_stall_timer = None;
+                                    inner.rx_stream_stalled.store(false, Ordering::Release);
+                                }
+                                PushResult::WindowExceeded => {
+                                    inner.fail_with("smux v2 receive window exceeded".to_string());
+                                    return Poll::Ready(());
+                                }
+                                PushResult::Backpressure => {
+                                    if stall_expired {
+                                        drop_stalled_v1_stream(&inner, &entry);
+                                        rx_park_wait = None;
+                                        rx_stream_stall_timer = None;
+                                        inner.rx_stream_stalled.store(false, Ordering::Release);
+                                        continue 'rx;
+                                    }
+                                    if let Poll::Ready(()) = waiter.as_mut().poll(cx) {
+                                        rx_park = RxPark::Stream { entry, payload };
+                                        rx_park_wait = None;
+                                        continue 'rx;
+                                    }
+                                    rx_park = RxPark::Stream { entry, payload };
+                                    rx_park_wait = Some(waiter);
+                                    inner.rx_stream_stalled.store(true, Ordering::Release);
+                                    break 'rx;
+                                }
                             }
                         } else {
                             rx_park_wait = None;
+                            rx_stream_stall_timer = None;
                             inner.rx_stream_stalled.store(false, Ordering::Release);
                         }
                     }
@@ -1829,10 +1937,14 @@ async fn io_loop<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                     }
                     CMD_PSH => {
-                        if payload_len > inner.config.max_stream_buffer {
+                        let max_len = if inner.config.version == Version::V2 {
+                            inner.config.max_stream_buffer.max(INITIAL_PEER_WINDOW)
+                        } else {
+                            inner.config.max_stream_buffer
+                        };
+                        if payload_len > max_len {
                             inner.fail_with(format!(
-                                "cmdPSH length {payload_len} exceeds max_stream_buffer {}",
-                                inner.config.max_stream_buffer
+                                "cmdPSH length {payload_len} exceeds max_stream_buffer {max_len}"
                             ));
                             return Poll::Ready(());
                         }
@@ -1953,5 +2065,295 @@ async fn keepalive_loop(inner: Arc<SessionInner>, mut shutdown_rx: watch::Receiv
             }
             _ = shutdown_rx.changed() => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn v2_small_stream_buffer_absorbs_initial_window_burst() {
+        let (client_io, mut server_io) = tokio::io::duplex(512 * 1024);
+        let cfg = Config {
+            version: Version::V2,
+            max_stream_buffer: 64 * 1024,
+            max_receive_buffer: 512 * 1024,
+            keepalive_disabled: true,
+            ..Config::default()
+        };
+        let session = match Session::client(client_io, cfg) {
+            Ok(s) => s,
+            Err(e) => panic!("session init failed: {e}"),
+        };
+
+        // Simulate peer opening stream 2 and immediately sending 128 KiB (> 64 KiB)
+        // before observing our CMD_UPD(0, 65536).
+        let syn = FrameHeader {
+            version: Version::V2,
+            cmd: CMD_SYN,
+            length: 0,
+            sid: 2,
+        };
+        assert!(server_io.write_all(&syn.encode()).await.is_ok());
+
+        let chunk = vec![0x42u8; 32 * 1024];
+        for _ in 0..4 {
+            let psh = FrameHeader {
+                version: Version::V2,
+                cmd: CMD_PSH,
+                length: chunk.len() as u16,
+                sid: 2,
+            };
+            assert!(server_io.write_all(&psh.encode()).await.is_ok());
+            assert!(server_io.write_all(&chunk).await.is_ok());
+        }
+        assert!(server_io.flush().await.is_ok());
+
+        let mut stream = match session.accept_stream().await {
+            Ok(s) => s,
+            Err(e) => panic!("accept_stream failed: {e}"),
+        };
+        let mut received = vec![0u8; 128 * 1024];
+        assert!(stream.read_exact(&mut received).await.is_ok());
+        assert!(!session.is_closed());
+        session.close().await;
+    }
+
+    #[tokio::test]
+    async fn v2_exceeding_initial_window_still_fails_session() {
+        let (client_io, mut server_io) = tokio::io::duplex(512 * 1024);
+        let cfg = Config {
+            version: Version::V2,
+            max_stream_buffer: 64 * 1024,
+            max_receive_buffer: 1024 * 1024,
+            keepalive_disabled: true,
+            ..Config::default()
+        };
+        let session = match Session::client(client_io, cfg) {
+            Ok(s) => s,
+            Err(e) => panic!("session init failed: {e}"),
+        };
+
+        let syn = FrameHeader {
+            version: Version::V2,
+            cmd: CMD_SYN,
+            length: 0,
+            sid: 2,
+        };
+        assert!(server_io.write_all(&syn.encode()).await.is_ok());
+
+        // Send 256 KiB + 1 byte (exceeds INITIAL_PEER_WINDOW).
+        let chunk = vec![0x11u8; 32 * 1024];
+        for _ in 0..8 {
+            let psh = FrameHeader {
+                version: Version::V2,
+                cmd: CMD_PSH,
+                length: chunk.len() as u16,
+                sid: 2,
+            };
+            assert!(server_io.write_all(&psh.encode()).await.is_ok());
+            assert!(server_io.write_all(&chunk).await.is_ok());
+        }
+        let extra = FrameHeader {
+            version: Version::V2,
+            cmd: CMD_PSH,
+            length: 1,
+            sid: 2,
+        };
+        assert!(server_io.write_all(&extra.encode()).await.is_ok());
+        assert!(server_io.write_all(&[0x99]).await.is_ok());
+        assert!(server_io.flush().await.is_ok());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !session.is_closed() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(session.is_closed());
+        session.close().await;
+    }
+
+    #[tokio::test]
+    async fn monotonic_remote_sid_rejects_replayed_old_sid_beyond_8192() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let cfg = Config {
+            version: Version::V1,
+            max_streams: 16,
+            keepalive_disabled: true,
+            ..Config::default()
+        };
+        let session = match Session::client(client_io, cfg) {
+            Ok(s) => s,
+            Err(e) => panic!("session init failed: {e}"),
+        };
+        let (accept_tx, _accept_rx) = mpsc::channel(16);
+
+        // First accept SID 2, then jump far past 8192 streams (SID 20000).
+        let syn_2 = FrameHeader {
+            version: Version::V1,
+            cmd: CMD_SYN,
+            length: 0,
+            sid: 2,
+        };
+        assert!(process_complete_frame(&session.guard.0, &accept_tx, syn_2, None).is_ok());
+        let syn_20000 = FrameHeader {
+            version: Version::V1,
+            cmd: CMD_SYN,
+            length: 0,
+            sid: 20_000,
+        };
+        assert!(process_complete_frame(&session.guard.0, &accept_tx, syn_20000, None).is_ok());
+
+        // Replaying SID 2 must be rejected even after >8192 SIDs.
+        assert!(process_complete_frame(&session.guard.0, &accept_tx, syn_2, None).is_err());
+        assert!(session.is_closed());
+
+        drop(server_io);
+        session.close().await;
+    }
+
+    #[tokio::test]
+    async fn open_stream_does_not_advance_next_sid_when_max_streams_reached() {
+        let (client_io, _server_io) = tokio::io::duplex(64 * 1024);
+        let cfg = Config {
+            version: Version::V1,
+            max_streams: 1,
+            keepalive_disabled: true,
+            ..Config::default()
+        };
+        let session = match Session::client(client_io, cfg) {
+            Ok(s) => s,
+            Err(e) => panic!("session init failed: {e}"),
+        };
+
+        let s1 = session.open_stream().await;
+        assert!(s1.is_ok());
+        let sid_after_first = session.guard.0.next_sid.load(Ordering::Acquire);
+        assert_eq!(sid_after_first, 3);
+
+        let s2 = session.open_stream().await;
+        assert!(matches!(s2, Err(SmuxError::MaxStreamsReached(1))));
+        assert_eq!(
+            session.guard.0.next_sid.load(Ordering::Acquire),
+            sid_after_first
+        );
+
+        session.close().await;
+    }
+
+    #[tokio::test]
+    async fn v1_stalled_stream_drops_itself_without_freezing_session() {
+        let (client_io, mut server_io) = tokio::io::duplex(512 * 1024);
+        let cfg = Config {
+            version: Version::V1,
+            max_stream_buffer: 4096,
+            max_receive_buffer: 64 * 1024,
+            keepalive_disabled: true,
+            ..Config::default()
+        };
+        let session = match Session::client(client_io, cfg) {
+            Ok(s) => s,
+            Err(e) => panic!("session init failed: {e}"),
+        };
+
+        // Use a short stall timeout via direct io_loop invocation for fast test execution.
+        let (io2, mut peer2) = tokio::io::duplex(512 * 1024);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (accept_tx, mut accept_rx) = mpsc::channel(16);
+        let inner = Arc::new(SessionInner {
+            role: Role::Client,
+            config: Config {
+                version: Version::V1,
+                max_stream_buffer: 4096,
+                max_receive_buffer: 64 * 1024,
+                keepalive_disabled: true,
+                ..Config::default()
+            },
+            next_sid: AtomicU32::new(1),
+            go_away: AtomicBool::new(false),
+            session_active: AtomicBool::new(false),
+            session_buffered: AtomicU32::new(0),
+            rx_stream_stalled: AtomicBool::new(false),
+            v1_stream_stall_timeout: Duration::from_millis(80),
+            bucket_notify: Arc::new(Notify::new()),
+            streams: Mutex::new(SessionStreams::new()),
+            send_queue: Mutex::new(SendQueueState::new()),
+            data_frame_count: AtomicUsize::new(0),
+            ctrl_space_notify: Notify::new(),
+            closed: AtomicBool::new(false),
+            error: Mutex::new(None),
+            shutdown_tx,
+        });
+        let task = tokio::spawn(io_loop(io2, Arc::clone(&inner), accept_tx, shutdown_rx));
+
+        // Open stalled stream 2 (never read) and fill > 4096 bytes.
+        let syn2 = FrameHeader {
+            version: Version::V1,
+            cmd: CMD_SYN,
+            length: 0,
+            sid: 2,
+        };
+        assert!(peer2.write_all(&syn2.encode()).await.is_ok());
+        let psh2 = FrameHeader {
+            version: Version::V1,
+            cmd: CMD_PSH,
+            length: 4096,
+            sid: 2,
+        };
+        assert!(peer2.write_all(&psh2.encode()).await.is_ok());
+        assert!(peer2.write_all(&vec![0xAAu8; 4096]).await.is_ok());
+        // Overflow frame that triggers RxPark::Stream.
+        let psh2_over = FrameHeader {
+            version: Version::V1,
+            cmd: CMD_PSH,
+            length: 64,
+            sid: 2,
+        };
+        assert!(peer2.write_all(&psh2_over.encode()).await.is_ok());
+        assert!(peer2.write_all(&[0xBBu8; 64]).await.is_ok());
+
+        // Open healthy stream 4 right behind it.
+        let syn4 = FrameHeader {
+            version: Version::V1,
+            cmd: CMD_SYN,
+            length: 0,
+            sid: 4,
+        };
+        assert!(peer2.write_all(&syn4.encode()).await.is_ok());
+        let psh4 = FrameHeader {
+            version: Version::V1,
+            cmd: CMD_PSH,
+            length: 5,
+            sid: 4,
+        };
+        assert!(peer2.write_all(&psh4.encode()).await.is_ok());
+        assert!(peer2.write_all(b"hello").await.is_ok());
+        assert!(peer2.flush().await.is_ok());
+
+        // Accept stalled stream 2 (do NOT read it).
+        let _stalled = accept_rx.recv().await;
+        // Healthy stream 4 must be accepted and readable after the 80ms stall timeout.
+        let healthy = tokio::time::timeout(Duration::from_secs(2), accept_rx.recv())
+            .await
+            .ok()
+            .flatten();
+        assert!(healthy.is_some());
+        if let Some(entry4) = healthy {
+            let mut s4 = Stream::new(Arc::clone(&inner), entry4);
+            let mut buf = [0u8; 5];
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), s4.read_exact(&mut buf))
+                    .await
+                    .is_ok()
+            );
+            assert_eq!(&buf, b"hello");
+        }
+        assert!(!inner.is_closed());
+
+        inner.begin_shutdown();
+        let _ = task.await;
+        let _ = server_io.shutdown().await;
+        session.close().await;
     }
 }

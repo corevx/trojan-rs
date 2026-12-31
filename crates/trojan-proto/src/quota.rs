@@ -81,6 +81,7 @@ impl IpQuotaTracker {
     /// Attempts to acquire an IP quota slot and returns a RAII guard that releases
     /// the slot deterministically on drop.
     pub fn try_acquire(&self, user: &UserHash, ip: IpAddr) -> Option<IpQuotaGuard> {
+        let ip = ip.to_canonical();
         if self.unlimited.load(Ordering::Acquire) {
             return Some(IpQuotaGuard {
                 tracker: None,
@@ -104,6 +105,7 @@ impl IpQuotaTracker {
     /// Manually registers one active connection from `ip` for `user`.
     /// Returns `false` if admitting this IP would exceed the distinct-IP limit.
     pub fn add_ip(&self, user: &UserHash, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let default_limit = inner.default_limit;
         let state = inner.users.entry(user.clone()).or_default();
@@ -124,6 +126,7 @@ impl IpQuotaTracker {
     /// Manually releases one active connection from `ip` for `user`.
     /// Returns `true` if an entry existed and was decremented/removed.
     pub fn del_ip(&self, user: &UserHash, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = inner.users.get_mut(user) else {
             return false;
@@ -156,6 +159,7 @@ impl IpQuotaTracker {
 
     /// Returns the active connection refcount for `(user, ip)`.
     pub fn ip_refcount(&self, user: &UserHash, ip: IpAddr) -> usize {
+        let ip = ip.to_canonical();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .users
@@ -193,5 +197,36 @@ impl IpQuotaGuard {
 impl Drop for IpQuotaGuard {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn canonicalizes_ipv4_mapped_ipv6_addresses() {
+        let tracker = IpQuotaTracker::new(1);
+        let user = UserHash::from_password("test-password");
+        let v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+        let mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc633, 0x642a));
+
+        let g1 = tracker.try_acquire(&user, v4);
+        assert!(g1.is_some());
+        let g2 = tracker.try_acquire(&user, mapped);
+        assert!(g2.is_some(), "mapped IPv4 must share quota slot with IPv4");
+        assert_eq!(tracker.active_ip_count(&user), 1);
+        assert_eq!(tracker.ip_refcount(&user, v4), 2);
+        assert_eq!(tracker.ip_refcount(&user, mapped), 2);
+
+        let other = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+        assert!(tracker.try_acquire(&user, other).is_none());
+
+        drop(g1);
+        assert_eq!(tracker.ip_refcount(&user, v4), 1);
+        drop(g2);
+        assert_eq!(tracker.active_ip_count(&user), 0);
+        assert_eq!(tracker.ip_refcount(&user, mapped), 0);
     }
 }

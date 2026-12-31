@@ -117,10 +117,20 @@ pub fn is_sni_matched(pattern: &str, domain: &str) -> bool {
 struct FileSnapshot {
     cert_mtime: Option<SystemTime>,
     cert_len: u64,
+    #[cfg(unix)]
+    cert_ino: u64,
     key_mtime: Option<SystemTime>,
     key_len: u64,
+    #[cfg(unix)]
+    key_ino: u64,
     cert_sha256: [u8; 32],
     key_sha256: [u8; 32],
+}
+
+#[cfg(unix)]
+fn file_inode(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
 }
 
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
@@ -205,8 +215,12 @@ impl HotReloadCertResolver {
         let snapshot = FileSnapshot {
             cert_mtime: cert_meta.modified().ok(),
             cert_len: cert_meta.len(),
+            #[cfg(unix)]
+            cert_ino: file_inode(&cert_meta),
             key_mtime: key_meta.modified().ok(),
             key_len: key_meta.len(),
+            #[cfg(unix)]
+            key_ino: file_inode(&key_meta),
             cert_sha256,
             key_sha256,
         };
@@ -251,12 +265,18 @@ impl HotReloadCertResolver {
         let key_mtime = key_meta.modified().ok();
         let cert_len = cert_meta.len();
         let key_len = key_meta.len();
+        #[cfg(unix)]
+        let cert_ino = file_inode(&cert_meta);
+        #[cfg(unix)]
+        let key_ino = file_inode(&key_meta);
 
-        if snapshot.cert_mtime == cert_mtime
+        let unchanged = snapshot.cert_mtime == cert_mtime
             && snapshot.cert_len == cert_len
             && snapshot.key_mtime == key_mtime
-            && snapshot.key_len == key_len
-        {
+            && snapshot.key_len == key_len;
+        #[cfg(unix)]
+        let unchanged = unchanged && snapshot.cert_ino == cert_ino && snapshot.key_ino == key_ino;
+        if unchanged {
             return Ok(false);
         }
 
@@ -271,6 +291,11 @@ impl HotReloadCertResolver {
             snapshot.key_mtime = key_mtime;
             snapshot.cert_len = cert_len;
             snapshot.key_len = key_len;
+            #[cfg(unix)]
+            {
+                snapshot.cert_ino = cert_ino;
+                snapshot.key_ino = key_ino;
+            }
             return Ok(false);
         }
 
@@ -290,6 +315,11 @@ impl HotReloadCertResolver {
         let new_gen = self.generation.fetch_add(1, Ordering::AcqRel).saturating_add(1);
         snapshot.cert_mtime = cert_mtime;
         snapshot.cert_len = cert_len;
+        #[cfg(unix)]
+        {
+            snapshot.cert_ino = cert_ino;
+            snapshot.key_ino = key_ino;
+        }
         snapshot.key_mtime = key_mtime;
         snapshot.key_len = key_len;
         snapshot.cert_sha256 = cert_sha256;

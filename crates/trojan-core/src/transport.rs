@@ -109,8 +109,18 @@ impl ClientTransportStack {
                 Ok(BoxedStream::new(stream))
             }
             _ => {
-                let tcp = TcpStream::connect(remote_addr)
+                let connect_timeout = match self {
+                    Self::WsPlain {
+                        handshake_timeout, ..
+                    }
+                    | Self::Wss {
+                        handshake_timeout, ..
+                    } if !handshake_timeout.is_zero() => *handshake_timeout,
+                    _ => DEFAULT_HANDSHAKE_TIMEOUT,
+                };
+                let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect(remote_addr))
                     .await
+                    .map_err(|_| "tcp connect timeout".to_owned())?
                     .map_err(|e| e.to_string())?;
                 self.wrap(tcp).await
             }

@@ -22,6 +22,15 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
+fn validate_no_control_chars(s: &str, label: &str) -> io::Result<()> {
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(invalid_data(format!(
+            "{label} must not contain ASCII control characters"
+        )));
+    }
+    Ok(())
+}
+
 fn read_u8_at(buf: &[u8], offset: usize, label: &str) -> io::Result<u8> {
     buf.get(offset)
         .copied()
@@ -50,7 +59,9 @@ pub struct ConnMeta {
 impl ConnMeta {
     /// Encodes metadata into its fixed-header TLV wire representation.
     pub fn encode(&self) -> io::Result<Vec<u8>> {
-        let sni_bytes = self.sni.as_deref().unwrap_or("").as_bytes();
+        let sni_str = self.sni.as_deref().unwrap_or("");
+        validate_no_control_chars(sni_str, "ConnMeta SNI")?;
+        let sni_bytes = sni_str.as_bytes();
         if sni_bytes.len() > MAX_SNI_LEN {
             return Err(invalid_data(format!("sni exceeds {MAX_SNI_LEN} bytes")));
         }
@@ -135,6 +146,7 @@ impl ConnMeta {
                 .ok_or_else(|| invalid_data("ConnMeta offset overflow"))?;
             let s = std::str::from_utf8(sni_raw)
                 .map_err(|_| invalid_data("invalid UTF-8 in ConnMeta SNI"))?;
+            validate_no_control_chars(s, "ConnMeta SNI")?;
             Some(s.to_owned())
         };
         Ok((
@@ -201,10 +213,10 @@ impl ConnMeta {
         } else {
             let mut sni_buf = vec![0u8; sni_len];
             r.read_exact(&mut sni_buf).await?;
-            Some(
-                String::from_utf8(sni_buf)
-                    .map_err(|_| invalid_data("invalid UTF-8 in ConnMeta SNI"))?,
-            )
+            let s = String::from_utf8(sni_buf)
+                .map_err(|_| invalid_data("invalid UTF-8 in ConnMeta SNI"))?;
+            validate_no_control_chars(&s, "ConnMeta SNI")?;
+            Some(s)
         };
         Ok(Self {
             peer_addr: SocketAddr::new(ip, port),
@@ -237,6 +249,8 @@ impl OutboundDialMeta {
 
     /// Encodes dial metadata into its fixed-header TLV wire representation.
     pub fn encode(&self) -> io::Result<Vec<u8>> {
+        validate_no_control_chars(&self.host, "OutboundDialMeta host")?;
+        validate_no_control_chars(&self.sni, "OutboundDialMeta SNI")?;
         let host_bytes = self.host.as_bytes();
         if host_bytes.is_empty() {
             return Err(invalid_data("OutboundDialMeta host must not be empty"));
@@ -287,8 +301,9 @@ impl OutboundDialMeta {
         let mut offset = 6usize;
         let host_raw = read_slice(input, offset, host_len, "OutboundDialMeta host")?;
         let host = std::str::from_utf8(host_raw)
-            .map_err(|_| invalid_data("invalid UTF-8 in OutboundDialMeta host"))?
-            .to_owned();
+            .map_err(|_| invalid_data("invalid UTF-8 in OutboundDialMeta host"))?;
+        validate_no_control_chars(host, "OutboundDialMeta host")?;
+        let host = host.to_owned();
         offset = offset
             .checked_add(host_len)
             .ok_or_else(|| invalid_data("OutboundDialMeta offset overflow"))?;
@@ -314,9 +329,10 @@ impl OutboundDialMeta {
             offset = offset
                 .checked_add(sni_len)
                 .ok_or_else(|| invalid_data("OutboundDialMeta offset overflow"))?;
-            std::str::from_utf8(sni_raw)
-                .map_err(|_| invalid_data("invalid UTF-8 in OutboundDialMeta SNI"))?
-                .to_owned()
+            let s = std::str::from_utf8(sni_raw)
+                .map_err(|_| invalid_data("invalid UTF-8 in OutboundDialMeta SNI"))?;
+            validate_no_control_chars(s, "OutboundDialMeta SNI")?;
+            s.to_owned()
         };
 
         Ok((Self { host, port, sni }, offset))
@@ -359,6 +375,7 @@ impl OutboundDialMeta {
         r.read_exact(&mut host_buf).await?;
         let host = String::from_utf8(host_buf)
             .map_err(|_| invalid_data("invalid UTF-8 in OutboundDialMeta host"))?;
+        validate_no_control_chars(&host, "OutboundDialMeta host")?;
 
         let mut tail = [0u8; 3];
         r.read_exact(&mut tail).await?;
@@ -372,8 +389,10 @@ impl OutboundDialMeta {
         } else {
             let mut sni_buf = vec![0u8; sni_len];
             r.read_exact(&mut sni_buf).await?;
-            String::from_utf8(sni_buf)
-                .map_err(|_| invalid_data("invalid UTF-8 in OutboundDialMeta SNI"))?
+            let s = String::from_utf8(sni_buf)
+                .map_err(|_| invalid_data("invalid UTF-8 in OutboundDialMeta SNI"))?;
+            validate_no_control_chars(&s, "OutboundDialMeta SNI")?;
+            s
         };
         Ok(Self { host, port, sni })
     }
@@ -613,5 +632,49 @@ mod tests {
         let truncated = vec![b'T', b'R', b'O', b'D', 1, 4, b'a', b'b'];
         assert_err(OutboundDialMeta::decode(&truncated));
         assert_err(OutboundDialMeta::read_from(&mut Cursor::new(truncated)).await);
+    }
+
+    #[tokio::test]
+    async fn uds_meta_rejects_control_characters() {
+        for bad in ["evil.com\r\nX-Injected: 1", "evil\n.com", "evil\0.com", "evil\x7f.com"] {
+            let conn = ConnMeta {
+                peer_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+                sni: Some(bad.to_owned()),
+            };
+            assert_err(conn.encode());
+
+            let raw_conn = [
+                b"TRPM".as_slice(),
+                &[1, 4, 127, 0, 0, 1, 0, 80, bad.len() as u8],
+                bad.as_bytes(),
+            ]
+            .concat();
+            assert_err(ConnMeta::decode(&raw_conn));
+            assert_err(ConnMeta::read_from(&mut Cursor::new(raw_conn)).await);
+
+            assert_err(OutboundDialMeta::new(bad, 443, "").encode());
+            assert_err(OutboundDialMeta::new("ok.com", 443, bad).encode());
+
+            let raw_host = [
+                b"TROD".as_slice(),
+                &[1, bad.len() as u8],
+                bad.as_bytes(),
+                &[0x01, 0xBB, 0],
+            ]
+            .concat();
+            assert_err(OutboundDialMeta::decode(&raw_host));
+            assert_err(OutboundDialMeta::read_from(&mut Cursor::new(raw_host)).await);
+
+            let raw_sni = [
+                b"TROD".as_slice(),
+                &[1, 6],
+                b"ok.com",
+                &[0x01, 0xBB, bad.len() as u8],
+                bad.as_bytes(),
+            ]
+            .concat();
+            assert_err(OutboundDialMeta::decode(&raw_sni));
+            assert_err(OutboundDialMeta::read_from(&mut Cursor::new(raw_sni)).await);
+        }
     }
 }

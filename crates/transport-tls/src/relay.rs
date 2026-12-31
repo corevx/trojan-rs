@@ -10,6 +10,7 @@ use tokio::time::{Instant, Sleep};
 
 const INITIAL_RELAY_BUF_SIZE: usize = 8 * 1024;
 const RELAY_BUF_SIZE: usize = 64 * 1024;
+const MAX_PUMP_ITERATIONS_PER_POLL: usize = 16;
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Options governing a bidirectional relay.
@@ -199,10 +200,18 @@ impl CopyState {
         W: AsyncWrite + Unpin,
     {
         let eff_write_timeout = opts.write_timeout.or(opts.idle_timeout);
+        let mut iterations = 0usize;
         loop {
             if self.pos < self.cap {
                 match self.poll_write_progress(cx, writer, eff_write_timeout, last_activity) {
-                    Poll::Ready(Ok(())) => continue,
+                    Poll::Ready(Ok(())) => {
+                        iterations += 1;
+                        if iterations >= MAX_PUMP_ITERATIONS_PER_POLL {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        continue;
+                    }
                     other => return other,
                 }
             }
@@ -216,6 +225,12 @@ impl CopyState {
                 }
                 return self.poll_shutdown_bounded(cx, writer, opts.shutdown_timeout);
             }
+
+            if iterations >= MAX_PUMP_ITERATIONS_PER_POLL {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            iterations += 1;
 
             let mut rb = ReadBuf::new(&mut self.buf);
             match Pin::new(&mut *reader).poll_read(cx, &mut rb) {
@@ -247,6 +262,38 @@ impl CopyState {
             }
         }
     }
+
+    async fn drain_and_shutdown<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        shutdown_timeout: Duration,
+    ) {
+        let fut = async {
+            while self.pos < self.cap {
+                let slice = self.buf.get(self.pos..self.cap).unwrap_or(&[]);
+                match writer.write(slice).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        self.pos = self.pos.saturating_add(n);
+                        self.total = self
+                            .total
+                            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                        self.need_flush = true;
+                    }
+                }
+            }
+            if self.need_flush {
+                let _ = writer.flush().await;
+                self.need_flush = false;
+            }
+            let _ = writer.shutdown().await;
+        };
+        if shutdown_timeout.is_zero() {
+            fut.await;
+        } else {
+            let _ = tokio::time::timeout(shutdown_timeout, fut).await;
+        }
+    }
 }
 
 async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
@@ -257,14 +304,6 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
         if *rx.borrow() {
             return;
         }
-    }
-}
-
-async fn shutdown_with_timeout<W: AsyncWrite + Unpin>(writer: &mut W, timeout: Duration) {
-    if timeout.is_zero() {
-        let _ = writer.shutdown().await;
-    } else {
-        let _ = tokio::time::timeout(timeout, writer.shutdown()).await;
     }
 }
 
@@ -365,9 +404,9 @@ where
         tokio::select! {
             res = pump => res,
             _ = wait_shutdown(&mut shut) => {
-                let _ = tokio::join!(
-                    shutdown_with_timeout(&mut aw, opts.shutdown_timeout),
-                    shutdown_with_timeout(&mut bw, opts.shutdown_timeout),
+                tokio::join!(
+                    b_to_a.drain_and_shutdown(&mut aw, opts.shutdown_timeout),
+                    a_to_b.drain_and_shutdown(&mut bw, opts.shutdown_timeout),
                 );
                 Ok((a_to_b.total, b_to_a.total))
             }
@@ -427,9 +466,9 @@ where
         tokio::select! {
             res = pump => res,
             _ = wait_shutdown(&mut shut) => {
-                let _ = tokio::join!(
-                    shutdown_with_timeout(&mut a, opts.shutdown_timeout),
-                    shutdown_with_timeout(&mut bw, opts.shutdown_timeout),
+                tokio::join!(
+                    b_to_a.drain_and_shutdown(&mut a, opts.shutdown_timeout),
+                    a_to_b.drain_and_shutdown(&mut bw, opts.shutdown_timeout),
                 );
                 Ok((a_to_b.total, b_to_a.total))
             }
@@ -458,4 +497,30 @@ where
     let (ar, aw) = tokio::io::split(a);
     let (br, bw) = tokio::io::split(b);
     relay_split(ar, aw, br, bw, opts, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drain_and_shutdown_flushes_remaining_buffered_bytes() {
+        let mut state = CopyState::new();
+        let payload = b"hello-tail-bytes";
+        if let Some(dst) = state.buf.get_mut(..payload.len()) {
+            dst.copy_from_slice(payload);
+        }
+        state.pos = 0;
+        state.cap = payload.len();
+
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        state
+            .drain_and_shutdown(&mut writer, Duration::from_secs(1))
+            .await;
+
+        let mut received = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut received).await;
+        assert_eq!(received, payload);
+        assert_eq!(state.total, payload.len() as u64);
+    }
 }

@@ -728,20 +728,25 @@ async fn v2_receive_window_overflow_and_bad_cmd_upd_rejected() -> TestResult {
         keepalive_disabled: true,
         max_frame_size: 4096,
         max_stream_buffer: 4096,
-        max_receive_buffer: 64 * 1024,
+        max_receive_buffer: 512 * 1024,
         ..Default::default()
     };
     let srv = Session::server(s_io, srv_cfg)?;
+    let mut raw_cli_cfg_buf = Vec::new();
     let mut syn_hdr = [2u8, smux_shaped::CMD_SYN, 0, 0, 1, 0, 0, 0];
     raw_cli.write_all(&syn_hdr).await?;
     let _st = srv.accept_stream().await?;
+    // Exceed INITIAL_PEER_WINDOW (256 KiB) since a compliant peer may send up to
+    // the implicit initial window before observing our CMD_UPD(0, 4096).
     let chunk = vec![0x5Au8; 4096];
-    let psh_hdr = [2u8, smux_shaped::CMD_PSH, 0, 16, 1, 0, 0, 0]; // 4096 BE? no LE: 0x1000
-    let mut psh = Vec::new();
-    psh.extend_from_slice(&psh_hdr);
-    psh.extend_from_slice(&chunk);
-    raw_cli.write_all(&psh).await?;
-    raw_cli.write_all(&psh).await?;
+    let psh_hdr = [2u8, smux_shaped::CMD_PSH, 0, 16, 1, 0, 0, 0]; // 4096 LE: 0x1000
+    raw_cli_cfg_buf.extend_from_slice(&psh_hdr);
+    raw_cli_cfg_buf.extend_from_slice(&chunk);
+    for _ in 0..65 {
+        if raw_cli.write_all(&raw_cli_cfg_buf).await.is_err() {
+            break;
+        }
+    }
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(srv.is_closed(), "v2 overflow must fail session");
     srv.close().await;

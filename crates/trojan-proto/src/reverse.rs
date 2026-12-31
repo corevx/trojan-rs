@@ -381,6 +381,8 @@ struct RegistryInner {
     preempt_cooldown: Duration,
 }
 
+const PREEMPT_HISTORY_PRUNE_THRESHOLD: usize = 256;
+
 /// Global reverse port ownership & ACL registry shared across TLS and WS underlays.
 ///
 /// Guarantees:
@@ -455,6 +457,7 @@ impl PortRegistry {
         }
         let evicted_txs = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::prune_preempt_history(&mut inner, Instant::now());
             inner.acls = deduped;
 
             let revoked_ports: Vec<u16> = inner
@@ -643,6 +646,9 @@ impl PortRegistry {
                     last_ip: client_ip,
                 },
             );
+            if inner.preempt_history.len() > PREEMPT_HISTORY_PRUNE_THRESHOLD {
+                Self::prune_preempt_history(&mut inner, now);
+            }
             preempted_event = Some(PreemptEvent {
                 user_prefix: user.prefix().to_owned(),
                 port,
@@ -708,6 +714,7 @@ impl PortRegistry {
     /// Releases `port` only if it is currently owned by `session_id`.
     pub fn release(&self, session_id: u64, port: u16) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_preempt_history(&mut inner, Instant::now());
         let is_owner = inner
             .port_owner
             .get(&port)
@@ -725,6 +732,7 @@ impl PortRegistry {
     /// Releases every port currently owned by `session_id`. Returns count released.
     pub fn release_session(&self, session_id: u64) -> usize {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_preempt_history(&mut inner, Instant::now());
         let ports: Vec<u16> = inner
             .port_owner
             .iter()
@@ -738,6 +746,22 @@ impl PortRegistry {
             }
         }
         released
+    }
+
+    fn prune_preempt_history(inner: &mut RegistryInner, now: Instant) {
+        let retention = inner.preempt_alert_window.max(inner.preempt_cooldown);
+        inner
+            .preempt_history
+            .retain(|_, hist| now.saturating_duration_since(hist.last_at) <= retention);
+    }
+
+    #[cfg(test)]
+    fn preempt_history_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .preempt_history
+            .len()
     }
 
     fn dec_user_listener(map: &mut HashMap<UserHash, usize>, user: &UserHash) {
@@ -812,5 +836,42 @@ impl PortGuard {
 impl Drop for PortGuard {
     fn drop(&mut self) {
         let _ = self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preempt_history_prunes_expired_entries_on_release() {
+        let registry =
+            PortRegistry::with_preempt_policy(Duration::from_millis(50), Duration::from_millis(10));
+        let user = UserHash::from_password("rev-user");
+        registry.set_user_acl(
+            user.clone(),
+            ReverseUserAcl {
+                bind_host: "127.0.0.1".to_owned(),
+                max_listeners: 4,
+                allow_ports: vec![PortRange { min: 20000, max: 20010 }],
+                same_user_preempt: true,
+            },
+        );
+
+        let now = Instant::now();
+        let r1 = registry.try_bind_at(&user, 1, 20001, None, None, now);
+        assert_eq!(r1.code, BindCode::Ok);
+        let r2 = registry.try_bind_at(&user, 2, 20001, None, None, now);
+        assert_eq!(r2.code, BindCode::Ok);
+        assert_eq!(registry.preempt_history_len(), 1);
+
+        // Immediately releasing should keep recent entry within retention window.
+        assert!(registry.release(2, 20001));
+        assert_eq!(registry.preempt_history_len(), 1);
+
+        // After retention elapses, replace_all_acls prunes expired history.
+        std::thread::sleep(Duration::from_millis(70));
+        let _ = registry.replace_all_acls(Vec::new());
+        assert_eq!(registry.preempt_history_len(), 0);
     }
 }

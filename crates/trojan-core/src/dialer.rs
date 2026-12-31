@@ -14,6 +14,9 @@ use crate::stream::BoxedStream;
 /// Default timeout for outbound TCP connection establishment.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum time spent dialing a single resolved address when fallback addresses remain.
+const PER_ADDR_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Future returned by [`OutboundDialer::dial_tcp`].
 pub type DialFuture<'a> = Pin<Box<dyn Future<Output = io::Result<BoxedStream>> + Send + 'a>>;
 
@@ -93,9 +96,33 @@ impl DirectDialer {
             }
             Address::Domain(_) => {
                 let addrs = self.dns.resolve(target, block_private).await?;
-                tokio::time::timeout(self.connect_timeout, TcpStream::connect(addrs.as_slice()))
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect dial timed out"))?
+                let deadline = tokio::time::Instant::now() + self.connect_timeout;
+                let mut last_err: Option<io::Error> = None;
+                let total = addrs.len();
+                for (idx, addr) in addrs.into_iter().enumerate() {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let attempt_timeout = if idx + 1 < total {
+                        remaining.min(PER_ADDR_CONNECT_TIMEOUT)
+                    } else {
+                        remaining
+                    };
+                    match tokio::time::timeout(attempt_timeout, TcpStream::connect(addr)).await {
+                        Ok(Ok(stream)) => return Ok(stream),
+                        Ok(Err(err)) => last_err = Some(err),
+                        Err(_) => {
+                            last_err = Some(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "connect dial timed out",
+                            ));
+                        }
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "connect dial timed out")
+                }))
             }
         }
     }
