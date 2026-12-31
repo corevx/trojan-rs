@@ -8,6 +8,10 @@ members = [
     "crates/smux-shaped",
     "crates/transport-tls",
     "bins/trojan-rs",
+    "plugins/plugin-socks5",
+    "plugins/plugin-httpupgrade",
+    "plugins/plugin-metrics",
+    "plugins/plugin-auth-http",
 ]
 
 [workspace.package]

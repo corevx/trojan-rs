@@ -183,20 +183,49 @@ pub(crate) async fn handle_udp_associate<S>(
 }
 
 pub(crate) async fn handle_mux_session<S>(
-    stream: S,
+    mut stream: S,
     peer: SocketAddr,
     req: TrojanRequest,
     state: Arc<ServerState>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    // Auto-negotiate smux v1/v2 by sniffing the very first version byte while
+    // keeping trojan-proto's 0x7f/MUX_CONN wire framing 100% frozen.
+    let mut ver_buf = [0u8; 1];
+    match tokio::time::timeout(
+        state.timeouts.handshake,
+        tokio::io::AsyncReadExt::read_exact(&mut stream, &mut ver_buf),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            tracing::debug!(peer = %peer, error = %err, "mux version byte read failed");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(peer = %peer, "mux version byte read timeout");
+            return;
+        }
+    }
+    let [ver_byte] = ver_buf;
+    let negotiated_ver = match ver_byte {
+        1 => SmuxVersion::V1,
+        2 => SmuxVersion::V2,
+        other => {
+            tracing::debug!(peer = %peer, version = other, "unsupported mux smux version");
+            return;
+        }
+    };
+    let prefixed = transport_tls::PrefixedStream::new(vec![ver_byte], stream);
     let smux_cfg = build_smux_config(
-        SmuxVersion::V1,
+        negotiated_ver,
         state.timeouts.mux_smux_idle,
         state.reverse_cfg.stream_buffer,
         state.reverse_cfg.shaping,
     );
-    let session = match SmuxSession::server(stream, smux_cfg) {
+    let session = match SmuxSession::server(prefixed, smux_cfg) {
         Ok(s) => s,
         Err(err) => {
             tracing::debug!(peer = %peer, error = %err, "mux session init failed");
@@ -204,6 +233,7 @@ pub(crate) async fn handle_mux_session<S>(
         }
     };
     let hash_prefix = safe_hash_prefix(req.user_hash.prefix().as_bytes());
+    let req_user_hash = req.user_hash.clone();
     let stream_sem = state.mux_concurrency.map(|c| Arc::new(Semaphore::new(c)));
     let mut shutdown = state.shutdown_rx.clone();
     let mut stream_tasks = JoinSet::new();
@@ -231,6 +261,7 @@ pub(crate) async fn handle_mux_session<S>(
         };
         let st = Arc::clone(&state);
         let hp = hash_prefix.clone();
+        let sub_hash = req_user_hash.clone();
         stream_tasks.spawn(async move {
             let _permit = permit;
             let mut s = mux_stream;
@@ -242,24 +273,35 @@ pub(crate) async fn handle_mux_session<S>(
             else {
                 return;
             };
-            if cmd != Command::Connect {
-                tracing::debug!(user = %hp, cmd = ?cmd, "unsupported simplesocks cmd in mux");
-                return;
-            }
-            let block_private = st.policy.load().egress_block_private;
-            if let Ok(upstream) = st.dialer.dial_tcp_direct(&target, block_private).await {
-                let _ = upstream.set_nodelay(true);
-                let (sr, sw) = s.into_split();
-                let (ur, uw) = upstream.into_split();
-                let _ = relay_split_bidirectional(
-                    sr,
-                    sw,
-                    ur,
-                    uw,
-                    st.timeouts.mux_idle,
-                    st.shutdown_rx.clone(),
-                )
-                .await;
+            match cmd {
+                Command::Connect => {
+                    let block_private = st.policy.load().egress_block_private;
+                    if let Ok(upstream) = st.dialer.dial_tcp_direct(&target, block_private).await {
+                        let _ = upstream.set_nodelay(true);
+                        let (sr, sw) = s.into_split();
+                        let (ur, uw) = upstream.into_split();
+                        let _ = relay_split_bidirectional(
+                            sr,
+                            sw,
+                            ur,
+                            uw,
+                            st.timeouts.mux_idle,
+                            st.shutdown_rx.clone(),
+                        )
+                        .await;
+                    }
+                }
+                Command::UdpAssociate => {
+                    let sub_req = TrojanRequest {
+                        user_hash: sub_hash,
+                        command: cmd,
+                        target,
+                    };
+                    handle_udp_associate(s, peer, sub_req, st).await;
+                }
+                other => {
+                    tracing::debug!(user = %hp, cmd = ?other, "unsupported simplesocks cmd in mux");
+                }
             }
         });
     }

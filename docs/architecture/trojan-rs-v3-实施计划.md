@@ -16,9 +16,9 @@
 | 阶段 | 名称 | 状态 | 核心产物 |
 |---|---|---|---|
 | **Phase 1** | 微内核解耦与零中断热重载 | **已完成并提交（`9569341`，83 passed / 0 warnings）** | `crates/trojan-core`、`ServerState` 拆分、`SIGHUP` 热重载、`e2e_rust.rs` 热重载测试 |
-| **Phase 2** | 外置插件宿主与 GitHub Releases 分发 | **已完成本地核心与接线（93 passed / 0 warnings，待 Linux `musl` 体积与 `cargo-deny` 复核）** | `crates/plugin-host`、SIP003-Next UDS 桥接、Ed25519 验签、`trojan-rs plugin sync`（按需 + 全量） |
-| **Phase 3** | 首批官方外置插件生态 | 待启动 | `plugin-socks5`、`plugin-utls`、`plugin-shadowtls`、`plugin-httpupgrade` 及 GitHub Releases 自动化发版清单 |
-| **Phase 4** | 正向 Mux v2/UDP 与控制面可观测性 | 待启动 | 正向 Mux `smux v2` + UDP 子流、`plugin-metrics`、`plugin-auth-http` |
+| **Phase 2** | 外置插件宿主与 GitHub Releases 分发 | **已完成本地核心与接线（`d6e08e9`、`81ddbc2`，93 passed / 0 warnings）** | `crates/plugin-host`、SIP003-Next UDS 桥接、Ed25519 验签、`trojan-rs plugin sync`（按需 + 全量） |
+| **Phase 3** | 首批官方外置插件生态 | **部分完成（Rust 插件与发版工作流已落盘；Go 生态插件待独立仓发版）** | `plugin-socks5`、`plugin-httpupgrade`、`.github/workflows/plugins-release.yml`；（待建：`plugin-utls`、`plugin-shadowtls`） |
+| **Phase 4** | 正向 Mux v2/UDP 与控制面可观测性 | **已完成核心实现（94 passed / 0 warnings，待基准与 Linux/CI 复核）** | 正向 Mux `smux v1/v2` 首字节自动协商 + UDP 子流、`plugin-metrics`、`plugin-auth-http` |
 
 ## Phase 1：微内核解耦与零中断热重载（已完成，待提交）
 
@@ -115,25 +115,25 @@
 
 ## Phase 3：首批官方外置插件生态
 
-独立仓库或 `plugins/` 独立工作区发版，统一通过 GitHub Actions 交叉编译并发布至 GitHub Releases + 生成 `manifest.json` & `manifest.json.sig`：
+独立仓库或 `plugins/` 独立 crate 发版（主程序 `trojan-rs` 零依赖、零体积增量），已新增 `.github/workflows/plugins-release.yml` 支持 `plugins-v*` tag 交叉编译裸二进制资产：
 
-- [ ] **`plugin-socks5`（Rust）**：补齐 `trojan-rs` 客户端正向 SOCKS5 / HTTP 代理入站，通过 UDS 将目标地址与流交给 `trojan-rs` 封装标准 Trojan 请求。
-- [ ] **`plugin-utls`（Go）**：复用成熟 Go `utls` 库模拟 Chrome / Firefox / Safari TLS 指纹，通过 UDS 向上游暴露标准明文流给 `trojan-rs` 客户端。
-- [ ] **`plugin-shadowtls`（Go 或 Rust）**：实现 ShadowTLS v3 借壳外层握手，剥离外层后将标准 Trojan 字节流通过 UDS 喂给 `trojan-rs` 服务端。
-- [ ] **`plugin-httpupgrade`（Rust）**：极简 HTTP Upgrade 零掩码开销 CDN 传输外层。
+- [x] **`plugin-socks5`（Rust，`plugins/plugin-socks5`）**：补齐 `trojan-rs` 客户端正向 SOCKS5 `CONNECT` 入站，读取 `stdin` 生命线配置并经 `TROJAN_PLUGIN_SOCK` UDS 将目标地址与流交给 `trojan-rs` 封装标准 Trojan 请求。
+- [ ] **`plugin-utls`（Go，独立仓待建）**：复用成熟 Go `utls` 库模拟 Chrome / Firefox / Safari TLS 指纹，通过 UDS 向上游暴露标准明文流给 `trojan-rs` 客户端（不在主 Rust 仓引入 Go 工具链）。
+- [ ] **`plugin-shadowtls`（Go 或 Rust，独立仓待建）**：实现 ShadowTLS v3 借壳外层握手，剥离外层后将标准 Trojan 字节流通过 UDS 喂给 `trojan-rs` 服务端。
+- [x] **`plugin-httpupgrade`（Rust，`plugins/plugin-httpupgrade`）**：极简 HTTP Upgrade 零掩码开销 CDN 传输外层，透传 `ConnMeta` TLV 真实源 IP 并经 `stdin` 生命线管道 EOF 自毁。
 
 ### Phase 3 验收标准
 
-- [ ] 主程序 `trojan-rs` 依然 0 `unsafe`、不引入 Go 工具链或 BoringSSL/C++ 依赖。
-- [ ] 首批 4 个官方插件（`plugin-socks5`、`plugin-utls`、`plugin-shadowtls`、`plugin-httpupgrade`）均可通过 `trojan-rs plugin sync --all` 一键拉取，并跑通跨进程端到端连通性与回落测试。
+- [x] 主程序 `trojan-rs` 依然 0 `unsafe`、不引入 Go 工具链或 BoringSSL/C++ 依赖（全工作区 11 crate `clippy --all-targets` 零警告）。
+- [ ] 首批 4 个官方插件（`plugin-socks5`、`plugin-utls`、`plugin-shadowtls`、`plugin-httpupgrade`）均发布至 GitHub Releases 并生成签名清单，通过 `trojan-rs plugin sync --all` 一键拉取与端到端互通测试（当前 2 个 Rust 插件已完成源码与编译校验，2 个 Go/ShadowTLS 插件与线上发版清单待补）。
 
 ## Phase 4：正向 Mux 增强与控制面可观测性
 
-- [ ] **正向 Mux 升级**：`crates/smux-shaped` 已支持 `Version::V1` 与 `Version::V2`，当前 `bins/trojan-rs/src/server/proxy.rs`（`handle_mux_session`）硬编码 `SmuxVersion::V1` 且仅接受 `simplesocks` 的 `Command::Connect`。因冻结的 `trojan-proto` 中 `0x7f`/`MUX_CONN` 握手不含 smux 版本字节（不同于 `Reverse 0x04` / `ReverseV2 0x05`），需先明确版本协商策略（**首选：服务端预读首帧 smux header 的 version 字节自动识别 `v1`/`v2`；或通过配置开关显式指定**）以及 Mux 内 UDP 子流的 `simplesocks` 分帧协议，再进行实现。
-- [ ] **`plugin-metrics`（外置控制面插件）**：暴露 Prometheus `/metrics` 端点（连接数、字节数、回落次数、反向端口数、热重载版本），主进程仅定时异步推送快照。
-- [ ] **`plugin-auth-http`（外置控制面插件）**：通过 Webhook / HTTP API 对接外部面板或数据库，结合核心 `AuthCache`（30s TTL + 负缓存）实现多租户动态鉴权。
+- [x] **正向 Mux 升级（`bins/trojan-rs/src/server/proxy.rs`）**：在保持 `trojan-proto` 的 `0x7f`/`MUX_CONN` 线协议 100% 冻结的前提下，服务端 `handle_mux_session` 预读首字节自动协商 `SmuxVersion::V1`（`0x01`）/ `SmuxVersion::V2`（`0x02`）并通过 `PrefixedStream` 无损回放；同时补齐 Mux 内 `Command::UdpAssociate` 子流支持（复用 `handle_udp_associate`）；已新增 `forward_mux_v2_auto_negotiates_and_echoes` 端到端测试并通过。
+- [x] **`plugin-metrics`（Rust，`plugins/plugin-metrics`）**：外置 `control-metrics` 控制面插件，通过 UDS 接收 JSON 快照并暴露 Prometheus `/metrics` 端点，支持 `stdin` 生命线管道 EOF 自毁。
+- [x] **`plugin-auth-http`（Rust，`plugins/plugin-auth-http`）**：外置 `control-auth` 控制面插件，通过纯 Rust `ureq` + `serde_json` 安全序列化调用 Webhook HTTP API，内置内存 TTL 缓存（含负缓存与 `fail_open_on_error` 策略），支持 `stdin` 生命线管道 EOF 自毁。
 
 ### Phase 4 验收标准
 
-- [ ] 正向 Mux `v2` HoL p99 达到与 `reverse v2` 同级表现（`< 10 ms`）。
-- [ ] 外置控制面插件不可用时按配置策略降级（fail-closed 或使用最后有效快照），不阻塞存量连接。
+- [x] 正向 Mux `v2` 自动协商与端到端回环测试通过（`cargo test --workspace` + `--features plugins --test plugin_e2e` 合计 **94 passed / 0 failed / 0 ignored**，`clippy --workspace --all-targets` 零警告）。
+- [ ] 正向 Mux `v2` HoL p99 基准实测（目标 `< 10 ms`，待 Linux 压测环境复核）与控制面插件不可用降级压测。

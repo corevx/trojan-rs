@@ -1236,3 +1236,50 @@ async fn policy_hot_reload_updates_passwords_and_acls_zero_drop() -> TestResult 
     echo_task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn forward_mux_v2_auto_negotiates_and_echoes() -> TestResult {
+    let dir = TempDir::new()?;
+    let (cert, key, pin) = gen_self_signed_cert(dir.path(), "localhost")?;
+    let (echo_addr, echo_task) = spawn_echo_server().await?;
+
+    let mut cfg = base_server_cfg(cert, key, "mux-v2-pw").await?;
+    cfg.handshake_timeout_secs = 15;
+    let (srv, _tx) = start_with_shutdown(cfg).await?;
+    let tls_addr = srv.tls_addr.ok_or("missing tls_addr")?;
+    let tls_conn = make_tls_connector("localhost", false, Some(pin))?;
+    let user_hash = UserHash::from_password("mux-v2-pw");
+
+    let mut tls = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    let mux_hdr = build_request_header(
+        &user_hash,
+        Command::Mux,
+        &TargetAddr::domain(trojan_proto::MUX_CONN_DOMAIN, 0),
+    )?;
+    tls.write_all(&mux_hdr).await?;
+    tls.flush().await?;
+
+    let smux_cfg = SmuxConfig {
+        version: SmuxVersion::V2,
+        ..SmuxConfig::default()
+    };
+    let sess = SmuxSession::client(tls, smux_cfg)?;
+    let mut stream = sess.open_stream().await?;
+    let mut ss_hdr = bytes::BytesMut::new();
+    ss_hdr.extend_from_slice(&[Command::Connect as u8]);
+    TargetAddr::from_ip_port(echo_addr.ip(), echo_addr.port()).encode(&mut ss_hdr)?;
+    let payload = b"forward-mux-v2-hello-world";
+    ss_hdr.extend_from_slice(payload);
+    stream.write_all(&ss_hdr).await?;
+    stream.flush().await?;
+
+    let mut got = vec![0u8; payload.len()];
+    stream.read_exact(&mut got).await?;
+    assert_eq!(got.as_slice(), payload);
+
+    drop(stream);
+    drop(sess);
+    srv.shutdown_and_wait().await;
+    echo_task.abort();
+    Ok(())
+}
