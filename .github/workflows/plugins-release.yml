@@ -5,44 +5,264 @@ on:
     tags:
       - "plugins-v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Plugins release tag name (e.g. plugins-v0.2.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build-rust-plugins:
+    name: Build Plugins (${{ matrix.target }})
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
-            use_cross: true
+            is_musl: true
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-            use_cross: true
+            os: ubuntu-24.04-arm
+            is_musl: true
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            use_cross: false
+            is_musl: false
           - target: aarch64-apple-darwin
             os: macos-latest
-            use_cross: false
+            is_musl: false
           - target: x86_64-apple-darwin
             os: macos-latest
-            use_cross: false
+            is_musl: false
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          if [ "${{ matrix.is_musl }}" = "true" ]; then
+            sudo apt-get install -y musl-tools cmake gcc g++ make perl
+          else
+            sudo apt-get install -y cmake gcc g++ make perl
+          fi
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: plugins-${{ matrix.target }}
+
       - name: Build bare Rust plugin binaries
+        shell: bash
         run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
           for p in plugin-socks5 plugin-httpupgrade plugin-metrics plugin-auth-http; do
             cargo build --release --locked -p "$p" --target "${{ matrix.target }}"
-            cp "target/${{ matrix.target }}/release/$p" "${p}-${{ github.ref_name }}-${{ matrix.target }}"
+            cp "target/${{ matrix.target }}/release/$p" "${p}-${TAG}-${{ matrix.target }}"
           done
+
       - name: Upload plugin assets
         uses: actions/upload-artifact@v4
         with:
           name: plugins-${{ matrix.target }}
-          path: "plugin-*-${{ github.ref_name }}-${{ matrix.target }}"
+          path: "plugin-*-${{ steps.meta.outputs.tag }}-${{ matrix.target }}"
+          if-no-files-found: error
+
+  publish-plugins-release:
+    name: Publish Plugins Release
+    needs: build-rust-plugins
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Download all plugin artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum plugin-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate manifest.json
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import time
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          plugin_version = re.sub(r"^(?:plugins-)?v", "", tag)
+          if not plugin_version:
+              raise SystemExit(f"Cannot derive plugin version from tag: {tag!r}")
+
+          cargo_toml = Path("Cargo.toml").read_text(encoding="utf-8")
+          in_ws_pkg = False
+          min_core_version = None
+          for line in cargo_toml.splitlines():
+              stripped = line.strip()
+              if stripped.startswith("[") and stripped.endswith("]"):
+                  in_ws_pkg = stripped == "[workspace.package]"
+                  continue
+              if in_ws_pkg:
+                  m = re.match(r'^version\s*=\s*"([^"]+)"\s*$', stripped)
+                  if m:
+                      min_core_version = m.group(1)
+                      break
+          if not min_core_version:
+              raise SystemExit("Could not read [workspace.package].version from Cargo.toml")
+
+          specs = [
+              ("plugin-socks5", "local-inbound", None),
+              ("plugin-httpupgrade", "inbound-transport", "trojan-plain"),
+              ("plugin-metrics", "control-metrics", None),
+              ("plugin-auth-http", "control-auth", None),
+          ]
+          targets = [
+              "x86_64-unknown-linux-musl",
+              "aarch64-unknown-linux-musl",
+              "x86_64-unknown-linux-gnu",
+              "aarch64-apple-darwin",
+              "x86_64-apple-darwin",
+          ]
+
+          assets_dir = Path("release-assets")
+          plugins = []
+          for name, role, payload_mode in specs:
+              entry_assets = {}
+              for target in targets:
+                  filename = f"{name}-{tag}-{target}"
+                  path = assets_dir / filename
+                  if path.is_file():
+                      digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                      entry_assets[target] = {
+                          "asset": filename,
+                          "sha256": digest,
+                      }
+              if not entry_assets:
+                  raise SystemExit(f"No assets found for plugin {name} (tag {tag})")
+              entry = {
+                  "name": name,
+                  "version": plugin_version,
+                  "role": role,
+                  "min_core_version": min_core_version,
+                  "assets": entry_assets,
+              }
+              if payload_mode is not None:
+                  entry["payload_mode"] = payload_mode
+              plugins.append(entry)
+
+          manifest = {
+              "manifest_epoch": max(1, int(time.time())),
+              "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "plugins": plugins,
+          }
+          out_path = assets_dir / "manifest.json"
+          out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(out_path.read_text(encoding="utf-8"))
+          PY
+
+      - name: Sign manifest.json (optional)
+        env:
+          PLUGINS_ED25519_SECRET_KEY_HEX: ${{ secrets.PLUGINS_ED25519_SECRET_KEY_HEX }}
+          PLUGINS_KEY_ID: ${{ secrets.PLUGINS_KEY_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${PLUGINS_ED25519_SECRET_KEY_HEX:-}" ]; then
+            echo "::warning::PLUGINS_ED25519_SECRET_KEY_HEX is not set; skipping manifest.json.sig generation."
+            exit 0
+          fi
+          if [ -z "${PLUGINS_KEY_ID:-}" ]; then
+            echo "::error::PLUGINS_KEY_ID must be set when PLUGINS_ED25519_SECRET_KEY_HEX is provided."
+            exit 1
+          fi
+          if ! python3 -c "import cryptography" >/dev/null 2>&1; then
+            python3 -m pip install --quiet cryptography
+          fi
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+          secret_hex = os.environ["PLUGINS_ED25519_SECRET_KEY_HEX"].strip()
+          key_id = os.environ["PLUGINS_KEY_ID"].strip()
+          raw_key = bytes.fromhex(secret_hex)
+          if len(raw_key) != 32:
+              raise SystemExit(f"PLUGINS_ED25519_SECRET_KEY_HEX must decode to 32 bytes, got {len(raw_key)}")
+
+          priv = Ed25519PrivateKey.from_private_bytes(raw_key)
+          manifest_bytes = Path("release-assets/manifest.json").read_bytes()
+          sig_hex = priv.sign(manifest_bytes).hex()
+
+          envelope = {
+              "key_id": key_id,
+              "signature_hex": sig_hex,
+          }
+          sig_path = Path("release-assets/manifest.json.sig")
+          sig_path.write_text(json.dumps(envelope, indent=2) + "\n", encoding="utf-8")
+          print(f"Signed manifest.json with key_id={key_id} -> {sig_path}")
+          PY
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "trojan-rs plugins ${{ steps.meta.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            release-assets/plugin-*
+            release-assets/SHA256SUMS.txt
+            release-assets/manifest.json
+            release-assets/manifest.json.sig

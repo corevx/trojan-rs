@@ -25,6 +25,10 @@ WORKSPACE_MEMBERS = (
     "smux-shaped",
     "transport-tls",
     "trojan-rs",
+    "plugin-socks5",
+    "plugin-httpupgrade",
+    "plugin-metrics",
+    "plugin-auth-http",
 )
 
 CARGO_TOML = Path("Cargo.toml")
