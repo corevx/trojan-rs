@@ -230,9 +230,27 @@ fn bind_private_uds(
     Ok(listener)
 }
 
+fn install_default_crypto_provider() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(feature = "tls-ring")]
+    {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Ok(())
+    }
+    #[cfg(all(not(feature = "tls-ring"), feature = "tls-aws-lc-rs"))]
+    {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        Ok(())
+    }
+    #[cfg(all(not(feature = "tls-ring"), not(feature = "tls-aws-lc-rs")))]
+    {
+        Err("plugin-auth-http requires either tls-ring or tls-aws-lc-rs feature".into())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    transport_tls::install_default_crypto_provider()?;
+    install_default_crypto_provider()?;
 
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut cfg_line = String::new();
