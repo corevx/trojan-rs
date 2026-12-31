@@ -667,7 +667,9 @@ version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "transport-tls",
  "ureq",
 ]
 
@@ -686,6 +688,7 @@ dependencies = [
  "tokio",
  "tracing",
  "transport-tls",
+ "trojan-core",
  "ureq",
 ]
 
@@ -693,10 +696,10 @@ dependencies = [
 name = "plugin-httpupgrade"
 version = "0.2.0"
 dependencies = [
- "plugin-host",
  "serde",
  "serde_json",
  "tokio",
+ "trojan-core",
 ]
 
 [[package]]
@@ -705,6 +708,7 @@ version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

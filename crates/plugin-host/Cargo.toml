@@ -23,6 +23,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "sync", "time"] }
 tracing.workspace = true
 transport-tls.workspace = true
+trojan-core.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]

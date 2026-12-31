@@ -35,7 +35,7 @@ trojan-core = { path = "crates/trojan-core" }
 plugin-host = { path = "crates/plugin-host", default-features = false }
 ws-lite = { path = "crates/ws-lite" }
 smux-shaped = { path = "crates/smux-shaped" }
-transport-tls = { path = "crates/transport-tls" }
+transport-tls = { path = "crates/transport-tls", default-features = false }
 
 # Async runtime & IO
 tokio = { version = "1", default-features = false }

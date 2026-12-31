@@ -8,7 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-plugin-host = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+trojan-core.workspace = true
