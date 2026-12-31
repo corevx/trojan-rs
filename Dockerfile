@@ -34,7 +34,7 @@ COPY crates ./crates
 COPY bins ./bins
 COPY plugins ./plugins
 
-ARG CARGO_FEATURES=""
+ARG CARGO_FEATURES="--features plugins"
 RUN set -f; if [ -n "${CARGO_FEATURES}" ]; then \
         cargo build --release --locked -p trojan-rs ${CARGO_FEATURES}; \
     else \
@@ -45,13 +45,16 @@ FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    libcap2-bin \
+    tini \
     tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin trojan
 
 COPY --from=builder /src/target/release/trojan-rs /usr/local/bin/trojan-rs
 
-RUN mkdir -p /etc/trojan-rs /var/lib/trojan-rs/plugins /var/lib/trojan-rs/run \
+RUN setcap 'cap_net_bind_service=+ep' /usr/local/bin/trojan-rs \
+    && mkdir -p /etc/trojan-rs /var/lib/trojan-rs/plugins /var/lib/trojan-rs/run \
     && chown -R root:trojan /etc/trojan-rs \
     && chmod 0750 /etc/trojan-rs \
     && chown -R trojan:trojan /var/lib/trojan-rs \
@@ -64,5 +67,5 @@ EXPOSE 443 27100
 
 STOPSIGNAL SIGTERM
 
-ENTRYPOINT ["/usr/local/bin/trojan-rs"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/trojan-rs"]
 CMD ["-c", "/etc/trojan-rs/config.yaml"]

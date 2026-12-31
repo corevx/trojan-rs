@@ -17,22 +17,66 @@ import subprocess
 import sys
 from pathlib import Path
 
-WORKSPACE_MEMBERS = (
-    "trojan-proto",
-    "trojan-core",
-    "plugin-host",
-    "ws-lite",
-    "smux-shaped",
-    "transport-tls",
-    "trojan-rs",
-    "plugin-socks5",
-    "plugin-httpupgrade",
-    "plugin-metrics",
-    "plugin-auth-http",
-)
-
 CARGO_TOML = Path("Cargo.toml")
 CARGO_LOCK = Path("Cargo.lock")
+
+
+def load_workspace_members(cargo_toml: Path) -> tuple[str, ...]:
+    """Parse package names from root Cargo.toml [workspace].members."""
+    text = cargo_toml.read_text(encoding="utf-8")
+    in_workspace = False
+    in_members = False
+    member_paths: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_workspace = line == "[workspace]"
+            in_members = False
+            continue
+        if not in_workspace:
+            continue
+        if not in_members and re.match(r"^members\s*=\s*\[", line):
+            in_members = True
+            rest = line.split("[", 1)[1]
+            if "]" in rest:
+                rest, _ = rest.split("]", 1)
+                in_members = False
+            member_paths.extend(re.findall(r'"([^"]+)"', rest))
+            continue
+        if in_members:
+            if "]" in line:
+                before, _ = line.split("]", 1)
+                member_paths.extend(re.findall(r'"([^"]+)"', before))
+                in_members = False
+            else:
+                member_paths.extend(re.findall(r'"([^"]+)"', line))
+
+    names: list[str] = []
+    root = cargo_toml.parent
+    for rel in member_paths:
+        pkg_toml = root / rel / "Cargo.toml"
+        if not pkg_toml.is_file():
+            raise RuntimeError(f"Workspace member Cargo.toml not found: {pkg_toml}")
+        in_pkg = False
+        pkg_name: str | None = None
+        for raw_line in pkg_toml.read_text(encoding="utf-8").splitlines():
+            s = raw_line.strip()
+            if s.startswith("[") and s.endswith("]"):
+                in_pkg = s == "[package]"
+                continue
+            if in_pkg:
+                m = re.match(r'^name\s*=\s*"([^"]+)"\s*$', s)
+                if m:
+                    pkg_name = m.group(1)
+                    break
+        if not pkg_name:
+            raise RuntimeError(f"Could not read [package].name from {pkg_toml}")
+        names.append(pkg_name)
+    if not names:
+        raise RuntimeError("No workspace members found in Cargo.toml")
+    return tuple(names)
 
 COMMIT_DELIM = "---TROJAN_RS_COMMIT_END---"
 FIELD_DELIM = "---TROJAN_RS_FIELD---"
@@ -103,7 +147,10 @@ def update_workspace_version(cargo_toml: Path, new_version: str) -> None:
     cargo_toml.write_text("".join(out), encoding="utf-8")
 
 
-def update_cargo_lock_versions(cargo_lock: Path, new_version: str) -> int:
+def update_cargo_lock_versions(
+    cargo_lock: Path, new_version: str, workspace_members: tuple[str, ...]
+) -> int:
+    member_set = set(workspace_members)
     text = cargo_lock.read_text(encoding="utf-8")
     lines = text.splitlines(keepends=True)
     out: list[str] = []
@@ -114,7 +161,7 @@ def update_cargo_lock_versions(cargo_lock: Path, new_version: str) -> int:
 
     def flush_pkg() -> None:
         nonlocal pkg_buf, pkg_name, updated_count
-        if pkg_name in WORKSPACE_MEMBERS:
+        if pkg_name in member_set:
             new_buf: list[str] = []
             replaced = False
             for bline in pkg_buf:
@@ -149,9 +196,9 @@ def update_cargo_lock_versions(cargo_lock: Path, new_version: str) -> int:
     if in_pkg:
         flush_pkg()
 
-    if updated_count != len(WORKSPACE_MEMBERS):
+    if updated_count != len(member_set):
         raise RuntimeError(
-            f"Expected to update {len(WORKSPACE_MEMBERS)} workspace packages in Cargo.lock, "
+            f"Expected to update {len(member_set)} workspace packages in Cargo.lock, "
             f"but updated {updated_count}"
         )
 
@@ -208,11 +255,13 @@ def classify_commit(commit: dict[str, str]) -> tuple[str, str]:
         if ctype == "security":
             return "minor", "security"
         if ctype == "refactor":
-            return "minor", "refactor"
+            return "patch", "refactor"
         if ctype == "fix":
             return "patch", "fix"
         if ctype == "perf":
             return "patch", "perf"
+        if ctype in ("docs", "ci", "test", "chore"):
+            return "none", "other"
         return "patch", "other"
 
     if has_breaking_footer:
@@ -301,7 +350,12 @@ def main() -> int:
 
     effective_bump = args.level or best_bump
     if effective_bump == "none":
-        effective_bump = "patch"
+        print(
+            f"Only non-releasable commits (docs/ci/test/chore) since "
+            f"{prev_tag or 'initial commit'}; skipping release."
+        )
+        write_gh_outputs({"should_release": "false", "current_version": current})
+        return 0
 
     new_version = bump_semver(current, effective_bump)
     new_tag = f"v{new_version}"
@@ -318,8 +372,9 @@ def main() -> int:
         args.notes_file.write_text(notes, encoding="utf-8")
 
     if args.apply and not args.dry_run:
+        workspace_members = load_workspace_members(CARGO_TOML)
         update_workspace_version(CARGO_TOML, new_version)
-        count = update_cargo_lock_versions(CARGO_LOCK, new_version)
+        count = update_cargo_lock_versions(CARGO_LOCK, new_version, workspace_members)
         print(f"Updated Cargo.toml and {count} workspace packages in Cargo.lock -> {new_version}")
     else:
         print("\n--- Release Notes Preview ---")

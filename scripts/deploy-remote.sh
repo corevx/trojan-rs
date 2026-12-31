@@ -6,7 +6,9 @@
 set -euo pipefail
 
 CONTAINER_NAME="${CONTAINER_NAME:-trojan-rs}"
-HEALTH_PORT="${HEALTH_PORT:-9000}"
+HEALTH_PORT="${HEALTH_PORT:-443}"
+HEALTH_MODE="${HEALTH_MODE:-tcp}" # tcp | http
+HEALTH_PATH="${HEALTH_PATH:-/}"
 SOAK_SEC="${SOAK_SEC:-20}"
 IMAGE_TAG="${IMAGE_TAG:-}"
 IMAGE_TAR="${IMAGE_TAR:-}"
@@ -26,7 +28,9 @@ Options:
   --build-amd64           Build linux/amd64 image locally via docker buildx & export tarball
   --features <flags>      Extra CARGO_FEATURES when using --build-amd64 (e.g. "--features plugins")
   --container <name>      Container name on remote hosts (default: trojan-rs)
-  --port <port>           Local TCP healthcheck port (default: 9000)
+  --port <port>           Local healthcheck port (default: 443)
+  --health-mode <mode>    Healthcheck mode: tcp or http (default: tcp)
+  --health-path <path>    HTTP probe path when --health-mode=http (default: /)
   --soak-sec <sec>        Healthcheck soak window in seconds (default: 20)
   --dry-run               Inspect remote hosts and print plan without changing containers
   -h, --help              Show this help message
@@ -44,6 +48,8 @@ while [ $# -gt 0 ]; do
         --features) CARGO_FEATURES="$2"; shift 2 ;;
         --container) CONTAINER_NAME="$2"; shift 2 ;;
         --port) HEALTH_PORT="$2"; shift 2 ;;
+        --health-mode) HEALTH_MODE="$2"; shift 2 ;;
+        --health-path) HEALTH_PATH="$2"; shift 2 ;;
         --soak-sec) SOAK_SEC="$2"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -111,6 +117,8 @@ CONTAINER_NAME="$4"
 HEALTH_PORT="$5"
 SOAK_SEC="$6"
 TAR_NAME="$7"
+HEALTH_MODE="${8:-tcp}"
+HEALTH_PATH="${9:-/}"
 
 if docker info >/dev/null 2>&1; then
     DOCKER=(docker)
@@ -141,7 +149,24 @@ check_health() {
         log "healthcheck failed: running=$running restarts=$restarts"
         return 1
     fi
-    if command -v python3 >/dev/null 2>&1; then
+    # Note: Raw TCP connect can false-positive if a dedicated accept thread stays alive
+    # while the Tokio runtime stalls. Prefer --health-mode=http (e.g. plugin-metrics /health)
+    # or an application-level probe whenever exposed.
+    if [ "$HEALTH_MODE" = "http" ] && command -v python3 >/dev/null 2>&1; then
+        python3 - "$HEALTH_PORT" "$HEALTH_PATH" <<'PY'
+import http.client, sys
+port = int(sys.argv[1])
+path = sys.argv[2]
+conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+try:
+    conn.request("GET", path)
+    resp = conn.getresponse()
+    if resp.status >= 500:
+        raise RuntimeError(f"HTTP healthcheck returned {resp.status}")
+finally:
+    conn.close()
+PY
+    elif command -v python3 >/dev/null 2>&1; then
         python3 - "$HEALTH_PORT" <<'PY'
 import socket, sys
 port = int(sys.argv[1])
@@ -162,6 +187,12 @@ rollback() {
     ROLLBACK_DONE=1
     log "ROLLBACK TRIGGERED: capturing failed container logs..."
     "${DOCKER[@]}" logs --tail 40 "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true
+    # Persist rollback diagnostics before on_exit cleans up STAGE_DIR.
+    local fail_log="/var/log/trojan-rs-cutover-failed-${TS}.log"
+    if [ -f "$LOG_FILE" ]; then
+        cp -f "$LOG_FILE" "$fail_log" 2>/dev/null || cat "$LOG_FILE" >&2 || true
+        log "Saved rollback diagnostics to $fail_log"
+    fi
     "${DOCKER[@]}" rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
     if "${DOCKER[@]}" inspect "$PREV_CONTAINER" >/dev/null 2>&1; then
         "${DOCKER[@]}" rename "$PREV_CONTAINER" "$CONTAINER_NAME"
@@ -181,12 +212,16 @@ on_exit() {
     local rc=$?
     if [ "$rc" -ne 0 ]; then
         rollback
+        if [ -f "$LOG_FILE" ]; then
+            cat "$LOG_FILE" >&2 || true
+        fi
     fi
     rm -rf "$STAGE_DIR"
-    exit "$rc"
 }
 trap '' HUP
-trap on_exit EXIT INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap on_exit EXIT
 
 log "Verifying uploaded image checksum..."
 ACTUAL_SHA="$(sha256sum "$TAR_PATH" | awk '{print $1}')"
@@ -226,13 +261,54 @@ prev_user = (cfg.get("User") or "").strip()
 args += ["--user", prev_user if prev_user else "0:0"]
 restart = (hc.get("RestartPolicy") or {}).get("Name") or ""
 if restart and restart != "no":
-    args += ["--restart", restart]
+    max_retry = (hc.get("RestartPolicy") or {}).get("MaximumRetryCount") or 0
+    if restart == "on-failure" and max_retry:
+        args += ["--restart", f"{restart}:{max_retry}"]
+    else:
+        args += ["--restart", restart]
+if hc.get("Init"):
+    args.append("--init")
+for cap in hc.get("CapAdd") or []:
+    args += ["--cap-add", cap]
+for opt in hc.get("SecurityOpt") or []:
+    args += ["--security-opt", opt]
+for ulim in hc.get("Ulimits") or []:
+    name = ulim.get("Name") or ""
+    soft = ulim.get("Soft")
+    hard = ulim.get("Hard")
+    if name and soft is not None and hard is not None:
+        args += ["--ulimit", f"{name}={soft}:{hard}"]
+log_cfg = hc.get("LogConfig") or {}
+log_type = log_cfg.get("Type") or ""
+if log_type:
+    args += ["--log-driver", log_type]
+    for lk, lv in (log_cfg.get("Config") or {}).items():
+        args += ["--log-opt", f"{lk}={lv}"]
+for env_entry in cfg.get("Env") or []:
+    args += ["-e", env_entry]
+for lk, lv in (cfg.get("Labels") or {}).items():
+    args += ["--label", f"{lk}={lv}"]
+entrypoint = cfg.get("Entrypoint")
+extra_cmd = []
+if isinstance(entrypoint, list) and entrypoint:
+    # Docker's --entrypoint accepts only argv[0]; prepend entrypoint[1:] before Cmd
+    # so multi-element entrypoints (e.g. ["/usr/bin/tini", "--", "/usr/local/bin/trojan-rs"])
+    # are preserved verbatim.
+    args += ["--entrypoint", entrypoint[0]]
+    extra_cmd = entrypoint[1:]
 for m in data.get("Mounts") or []:
-    if m.get("Type") == "bind":
+    mtype = m.get("Type")
+    dst = m.get("Destination") or ""
+    mode = "rw" if m.get("RW", True) else "ro"
+    if mtype == "bind":
         src = m["Source"]
-        dst = m["Destination"]
-        mode = "rw" if m.get("RW", True) else "ro"
         args += ["-v", f"{src}:{dst}:{mode}"]
+    elif mtype == "volume":
+        src = m.get("Name") or m.get("Source") or ""
+        if src and dst:
+            args += ["-v", f"{src}:{dst}:{mode}"]
+    elif mtype == "tmpfs" and dst:
+        args += ["--tmpfs", dst]
 # For non-host networking, preserve published ports.
 if net_mode != "host":
     pb = hc.get("PortBindings") or {}
@@ -246,7 +322,7 @@ if net_mode != "host":
                 args += ["-p", f"{hip}:{hp}:{cport}"]
             elif hp:
                 args += ["-p", f"{hp}:{cport}"]
-for k in cfg.get("Cmd") or []:
+for k in [*extra_cmd, *(cfg.get("Cmd") or [])]:
     args.append(f"CMD::{k}")
 with open(out_path, "w") as f:
     for a in args:
@@ -333,7 +409,7 @@ DRY_EOF
     scp -q -o BatchMode=yes "$IMAGE_TAR" "$REMOTE_SCRIPT" "${host}:${REMOTE_STAGE}/"
     echo "[$host] Executing remote cutover with automatic rollback (SIGHUP-safe)..."
     ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 "$host" \
-        "chmod +x '${REMOTE_STAGE}/remote-cutover.sh' && (nohup setsid '${REMOTE_STAGE}/remote-cutover.sh' '${REMOTE_STAGE}' '${IMAGE_TAG}' '${SHA256_VAL}' '${CONTAINER_NAME}' '${HEALTH_PORT}' '${SOAK_SEC}' '${TAR_NAME}' </dev/null >'${REMOTE_STAGE}/stdout.log' 2>&1 & echo \$! > '${REMOTE_STAGE}/pid') && while kill -0 \$(cat '${REMOTE_STAGE}/pid') 2>/dev/null; do sleep 1; done && cat '${REMOTE_STAGE}/stdout.log' 2>/dev/null || true" || true
+        "chmod +x '${REMOTE_STAGE}/remote-cutover.sh' && (nohup setsid '${REMOTE_STAGE}/remote-cutover.sh' '${REMOTE_STAGE}' '${IMAGE_TAG}' '${SHA256_VAL}' '${CONTAINER_NAME}' '${HEALTH_PORT}' '${SOAK_SEC}' '${TAR_NAME}' '${HEALTH_MODE}' '${HEALTH_PATH}' </dev/null >'${REMOTE_STAGE}/stdout.log' 2>&1 & echo \$! > '${REMOTE_STAGE}/pid') && while kill -0 \$(cat '${REMOTE_STAGE}/pid') 2>/dev/null; do sleep 1; done && cat '${REMOTE_STAGE}/stdout.log' 2>/dev/null || true" || true
     # Wait up to 45s in case SSH dropped mid-restart while remote script finished cutover/rollback.
     echo "[$host] Verifying final remote container state..."
     sleep 3

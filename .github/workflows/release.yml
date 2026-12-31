@@ -97,7 +97,7 @@ jobs:
       - name: Build release binary
         shell: bash
         run: |
-          cargo build --release --locked --target "${{ matrix.target }}" -p trojan-rs
+          cargo build --release --locked --features plugins --target "${{ matrix.target }}" -p trojan-rs
 
       - name: Package artifact (tar.gz)
         if: matrix.archive == 'tar.gz'
