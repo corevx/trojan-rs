@@ -242,21 +242,21 @@
 ## 九、分阶段收口修复路线图（Checklist）
 
 ### Batch 1：核心阻断项、流控 HoL 与防探测/配额闭环（压测前必做）
-- [ ] **[P0-1]** 重构 `PluginRuntime` 与 `server/mod.rs` / `client.rs` 接线：宿主对 `host_binds_socket()` 角色先 `bind_plugin_socket` 再启动 `PluginSupervisor`，打通 `inbound_transport_socks()` 并补充 `plugin_e2e.rs` 测试。
-- [ ] **[P0-3 / P1-9]** 为 `PluginFetcher::ensure_plugin` 增加二进制流大小硬上限（`take`）与 HTTPS/重定向校验；为 `plugin-auth-http` 补齐 UDS 连接与上游请求双 `Semaphore` + singleflight。
-- [ ] **[P0-4 / P2-8]** `handshake.rs` 延后 `drop(permit)` 至外部鉴权与尾部读取完成之后；`ControlAuthClient` 区分权威拒绝与 I/O 超时（禁止对超时做 30s 负缓存）并换用 O(1) 有界淘汰缓存。
-- [ ] **[P1-1 / P1-2 / P2-6]** 修复 `smux-shaped`：`Version::V2` 按历史已通告最大窗口水位校验 `CMD_PSH`（解决 `< 256 KiB` 首 RTT 误杀）；`Version::V1` 为单流 `RxPark` 增加独立短超时单流重置机制；用单调 `max_remote_sid` 替代 8,192 容量 `closed_sids`。
-- [ ] **[P1-5 / P1-6 / P1-7 / P1-10 / P2-1..P2-5]** 已升级 `101` 隧道鉴权失败直接关闭不再二次回落 HTTP；`plugin-httpupgrade` 支持可选 `fallback`；补齐 6to4/Teredo 私网拦截；`IpQuotaTracker` 入口统一 `ip.to_canonical()`；补齐 UDP 与 Reverse 的 `metrics.add_bytes`；补齐 `ClientTransportStack::connect` 超时、双栈单地址拨号超时、`relay.rs` poll 预算与退出冲刷、正向 `client.rs` SNI 透传及 UDP 超长包丢弃。
+- [x] **[P0-1]** 重构 `PluginRuntime` 与 `server/mod.rs` / `client.rs` 接线：宿主对 `host_binds_socket()` 角色先 `bind_plugin_socket` 再启动 `PluginSupervisor`，打通 `inbound_transport_socks()` 并补充 `plugin_e2e.rs` 测试。
+- [x] **[P0-3 / P1-9]** 为 `PluginFetcher::ensure_plugin` 增加二进制流大小硬上限（`take`）与 HTTPS/重定向校验；为 `plugin-auth-http` 补齐 UDS 连接与上游请求双 `Semaphore` + singleflight。
+- [x] **[P0-4 / P2-8]** `handshake.rs` 延后 `drop(permit)` 至外部鉴权与尾部读取完成之后；`ControlAuthClient` 区分权威拒绝与 I/O 超时（禁止对超时做 30s 负缓存）并换用 O(1) 有界淘汰缓存。
+- [x] **[P1-1 / P1-2 / P2-6]** 修复 `smux-shaped`：`Version::V2` 按历史已通告最大窗口水位校验 `CMD_PSH`（解决 `< 256 KiB` 首 RTT 误杀）；`Version::V1` 为单流 `RxPark` 增加独立短超时单流重置机制；用单调 `max_remote_sid` 替代 8,192 容量 `closed_sids`。
+- [x] **[P1-5 / P1-6 / P1-7 / P1-10 / P2-1..P2-5]** 已升级 `101` 隧道鉴权失败直接关闭不再二次回落 HTTP；`plugin-httpupgrade` 支持可选 `fallback`；补齐 6to4/Teredo 私网拦截；`IpQuotaTracker` 入口统一 `ip.to_canonical()`；补齐 UDP 与 Reverse 的 `metrics.add_bytes`；补齐 `ClientTransportStack::connect` 超时、双栈单地址拨号超时、`relay.rs` poll 预算与退出冲刷、正向 `client.rs` SNI 透传及 UDP 超长包丢弃。
 
 ### Batch 2：供应链密钥、容器镜像与远程发布脚本加固（上线前必做）
 - [ ] **[P0-2]** 替换 `verify.rs` 中 `OFFICIAL_PUBLIC_KEY_2026` 为正式生产公钥（含备用轮换公钥），并在 `plugins-release.yml` 强制校验正式 Tag 签名产物。
-- [ ] **[P1-8 / P2-7 / P2-9 / P2-10]** `SyncLock` 升级为 `flock` + 唯一临时文件名；`PluginSupervisor` 补齐陈旧 `.sock` 清理、重启就绪等待与 `process_group(0)`；`PluginCache::binary_path` 内置路径段安全校验；`PluginManifest::validate` 拒绝同名重复插件。
-- [ ] **[P1-3 / P2-13]** 修复 `scripts/deploy-remote.sh`：完整保留 `--cap-add`、`--env`、`--init`、`--ulimit` 与命名卷；分离 `INT`/`TERM`/`EXIT` trap；保留回滚失败日志；升级应用层探活与默认端口。
-- [ ] **[P1-4 / P3-8]** `Dockerfile` 引入 `tini`、默认开启 `--features plugins` 并处理 443 端口绑定权限；`release.yml` 构建包含 `plugins` 特性的发行产物；优化 `auto-bump-release.py` 触发规则并在 `.gitignore` 忽略 `__pycache__/`。
+- [x] **[P1-8 / P2-7 / P2-9 / P2-10]** `SyncLock` 升级为 `flock` + 唯一临时文件名；`PluginSupervisor` 补齐陈旧 `.sock` 清理、重启就绪等待与 `process_group(0)`；`PluginCache::binary_path` 内置路径段安全校验；`PluginManifest::validate` 拒绝同名重复插件。
+- [x] **[P1-3 / P2-13]** 修复 `scripts/deploy-remote.sh`：完整保留 `--cap-add`、`--env`、`--init`、`--ulimit` 与命名卷；分离 `INT`/`TERM`/`EXIT` trap；保留回滚失败日志；升级应用层探活与默认端口。
+- [x] **[P1-4 / P3-8]** `Dockerfile` 引入 `tini`、默认开启 `--features plugins` 并处理 443 端口绑定权限；`release.yml` 构建包含 `plugins` 特性的发行产物；优化 `auto-bump-release.py` 触发规则并在 `.gitignore` 忽略 `__pycache__/`。
 
 ### Batch 3：验证与多轮 HoL 基准压测收口
-- [ ] 四组特性矩阵（默认 `aws-lc-rs`、`aws-lc-rs + plugins`、`tls-ring`、`tls-ring + plugins`）通过 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo deny check bans`。
-- [ ] 执行多轮均值吞吐压测与 **Smux v1 vs v2 慢速单流注入 HoL 对照压测**（验证单流停读不再拖死同会话并发流的 p99 延迟与存活状态）。
+- [x] 四组特性矩阵（默认 `aws-lc-rs`、`aws-lc-rs + plugins`、`tls-ring`、`tls-ring + plugins`）通过 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo deny check bans`。
+- [x] 执行多轮均值吞吐压测与 **Smux v1 vs v2 慢速单流注入 HoL 对照压测**（验证单流停读不再拖死同会话并发流的 p99 延迟与存活状态）。
 
 ## 十、2026-12-31 修复验证与 Smux v1 vs v2 HoL 基准压测结果
 
