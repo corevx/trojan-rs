@@ -807,7 +807,13 @@ impl AppConfig {
                             .to_string(),
                     ));
                 }
-                if self.password.is_empty() && self.reverse.users.is_empty() {
+                let has_control_auth = self.run_type == RunType::Server
+                    && self
+                        .plugins
+                        .enabled
+                        .iter()
+                        .any(|p| p.trim() == "plugin-auth-http");
+                if !has_control_auth && self.password.is_empty() && self.reverse.users.is_empty() {
                     return Err(ConfigError::Invalid(
                         "at least one password or reverse user is required".to_string(),
                     ));
@@ -863,12 +869,17 @@ impl AppConfig {
                     .plugins
                     .local_inbound_sock
                     .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty());
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || self
+                        .plugins
+                        .enabled
+                        .iter()
+                        .any(|p| p.trim() == "plugin-socks5");
                 if !has_local_inbound
                     && (!self.reverse.enabled || self.reverse.forwards.is_empty())
                 {
                     return Err(ConfigError::Invalid(
-                        "client mode requires reverse.enabled=true with reverse.forwards, or plugins.local_inbound_sock"
+                        "client mode requires reverse.enabled=true with reverse.forwards, plugins.local_inbound_sock, or 'plugin-socks5' in plugins.enabled"
                             .to_string(),
                     ));
                 }
@@ -1328,5 +1339,33 @@ plugins:
             Some("127.0.0.1:9090")
         );
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn declarative_plugins_enabled_pass_validate() {
+        let mut client_cfg = AppConfig {
+            run_type: RunType::Client,
+            remote_addr: "127.0.0.1".to_string(),
+            remote_port: 443,
+            password: vec![SecretField::from("pw1")],
+            ..Default::default()
+        };
+        client_cfg.plugins.enabled = vec!["plugin-socks5".to_string()];
+        assert!(client_cfg.validate().is_ok());
+
+        let mut server_cfg = AppConfig {
+            run_type: RunType::Server,
+            local_addr: "127.0.0.1".to_string(),
+            local_port: 443,
+            ..Default::default()
+        };
+        server_cfg.ssl.cert = "c.pem".to_string();
+        server_cfg.ssl.key = "k.pem".to_string();
+        server_cfg.plugins.enabled = vec!["plugin-auth-http".to_string()];
+        assert!(server_cfg.validate().is_ok());
+
+        let mut cascade_cfg = server_cfg.clone();
+        cascade_cfg.run_type = RunType::Cascade;
+        assert!(cascade_cfg.validate().is_err());
     }
 }

@@ -15,9 +15,9 @@ use plugin_host::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
-use trojan_core::ClientTransportStack;
+use trojan_core::{ClientTransportStack, OutboundDialMeta};
 use trojan_proto::{Address, Command, TargetAddr, UserHash, build_request_header};
-use trojan_rs::client::run_local_inbound_uds_loop;
+use trojan_rs::client::{run_client, run_local_inbound_uds_loop};
 use trojan_rs::config::{AppConfig, InboundPluginConfig, RunType};
 use trojan_rs::server::start_server;
 
@@ -879,5 +879,426 @@ srv.close()
     assert!(snap.get("reload_version").and_then(serde_json::Value::as_u64).is_some());
 
     let _ = shut_tx.send(true);
+    srv.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn declarative_enabled_socks5_and_httpupgrade_end_to_end() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let (cert_path, key_path, _pin) = generate_self_signed_cert(dir.path());
+    let server_cache_dir = dir.path().join("srv-cache");
+    let server_runtime_dir = dir.path().join("srv-run");
+    let client_cache_dir = dir.path().join("cli-cache");
+    let client_runtime_dir = dir.path().join("cli-run");
+    let outbound_uds = dir.path().join("cli-out").join("httpupgrade-client.sock");
+    let echo_addr = spawn_echo_server().await;
+
+    let httpupgrade_probe = StdTcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+    let httpupgrade_port = httpupgrade_probe
+        .local_addr()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .port();
+    drop(httpupgrade_probe);
+    let httpupgrade_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), httpupgrade_port);
+
+    let socks5_probe = StdTcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+    let socks5_port = socks5_probe
+        .local_addr()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .port();
+    drop(socks5_probe);
+    let socks5_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), socks5_port);
+
+    let server_probe = StdTcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+    let server_tls_port = server_probe
+        .local_addr()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .port();
+    drop(server_probe);
+
+    let httpupgrade_script = r#"#!/usr/bin/env python3
+import ipaddress, json, os, socket, struct, sys, threading
+
+cfg = json.loads(sys.stdin.readline() or "{}")
+listen_host, listen_port = cfg["listen"].rsplit(":", 1)
+expected_path = cfg.get("path", "/upgrade")
+sock_path = os.environ["TROJAN_PLUGIN_SOCK"]
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind((listen_host, int(listen_port)))
+srv.listen(32)
+srv.settimeout(0.2)
+
+stop = threading.Event()
+def watch_stdin():
+    sys.stdin.read()
+    stop.set()
+
+def relay(src, dst):
+    try:
+        while True:
+            data = src.recv(4096)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+def handle(client, peer):
+    try:
+        buf = b""
+        while b"\r\n\r\n" not in buf and len(buf) < 16384:
+            chunk = client.recv(1024)
+            if not chunk:
+                return
+            buf += chunk
+        hdr_end = buf.find(b"\r\n\r\n")
+        if hdr_end < 0:
+            return
+        hdr = buf[:hdr_end].decode("utf-8", "replace")
+        preread = buf[hdr_end + 4:]
+        lines = hdr.split("\r\n")
+        parts = lines[0].split()
+        if len(parts) != 3 or parts[0] != "GET" or parts[1] != expected_path or parts[2] != "HTTP/1.1":
+            client.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip().lower()
+        if "httpupgrade" not in headers.get("upgrade", "") or "upgrade" not in headers.get("connection", ""):
+            client.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return
+        up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        up.connect(sock_path)
+        ip_obj = ipaddress.ip_address(peer[0])
+        if ip_obj.version == 4:
+            meta = b"TRPM" + bytes([1, 4]) + ip_obj.packed + struct.pack("!HB", peer[1], 0)
+        else:
+            meta = b"TRPM" + bytes([1, 6]) + ip_obj.packed + struct.pack("!HB", peer[1], 0)
+        up.sendall(meta)
+        if preread:
+            up.sendall(preread)
+        client.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: httpupgrade\r\n\r\n")
+        t1 = threading.Thread(target=relay, args=(client, up), daemon=True)
+        t2 = threading.Thread(target=relay, args=(up, client), daemon=True)
+        t1.start(); t2.start()
+        t1.join(); t2.join()
+        up.close()
+    except OSError:
+        pass
+    finally:
+        client.close()
+
+threading.Thread(target=watch_stdin, daemon=True).start()
+while not stop.is_set():
+    try:
+        conn, peer = srv.accept()
+        threading.Thread(target=handle, args=(conn, peer), daemon=True).start()
+    except socket.timeout:
+        continue
+    except OSError:
+        break
+srv.close()
+"#;
+
+    let socks5_script = r#"#!/usr/bin/env python3
+import json, os, socket, struct, sys, threading
+
+cfg = json.loads(sys.stdin.readline() or "{}")
+listen_host, listen_port = cfg["listen"].rsplit(":", 1)
+sock_path = os.environ["TROJAN_PLUGIN_SOCK"]
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind((listen_host, int(listen_port)))
+srv.listen(32)
+srv.settimeout(0.2)
+
+stop = threading.Event()
+def watch_stdin():
+    sys.stdin.read()
+    stop.set()
+
+def recv_exact(conn, n):
+    out = b""
+    while len(out) < n:
+        chunk = conn.recv(n - len(out))
+        if not chunk:
+            raise OSError("eof")
+        out += chunk
+    return out
+
+def relay(src, dst):
+    try:
+        while True:
+            data = src.recv(4096)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+def handle(client):
+    try:
+        ver, nmethods = recv_exact(client, 2)
+        if ver != 5:
+            return
+        methods = recv_exact(client, nmethods)
+        if 0 not in methods:
+            client.sendall(bytes([5, 0xFF]))
+            return
+        client.sendall(bytes([5, 0]))
+        rver, cmd, _rsv, atyp = recv_exact(client, 4)
+        if rver != 5 or cmd != 1 or atyp != 1:
+            client.sendall(bytes([5, 7, 0, 1, 0, 0, 0, 0, 0, 0]))
+            return
+        ip_bytes = recv_exact(client, 4)
+        port_bytes = recv_exact(client, 2)
+        up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        up.connect(sock_path)
+        up.sendall(bytes([1, 1]) + ip_bytes + port_bytes + b"\r\n")
+        client.sendall(bytes([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
+        t1 = threading.Thread(target=relay, args=(client, up), daemon=True)
+        t2 = threading.Thread(target=relay, args=(up, client), daemon=True)
+        t1.start(); t2.start()
+        t1.join(); t2.join()
+        up.close()
+    except OSError:
+        pass
+    finally:
+        client.close()
+
+threading.Thread(target=watch_stdin, daemon=True).start()
+while not stop.is_set():
+    try:
+        conn, _ = srv.accept()
+        threading.Thread(target=handle, args=(conn,), daemon=True).start()
+    except socket.timeout:
+        continue
+    except OSError:
+        break
+srv.close()
+"#;
+
+    let server_cache = PluginCache::new(server_cache_dir.clone());
+    let installed_hu =
+        install_mock_plugin_script(&server_cache, "plugin-httpupgrade", httpupgrade_script);
+    let mut srv_lock = ManifestLock {
+        manifest_epoch: 1,
+        installed: BTreeMap::new(),
+    };
+    srv_lock
+        .installed
+        .insert("plugin-httpupgrade".to_owned(), installed_hu);
+    server_cache
+        .write_lock(&srv_lock)
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let client_cache = PluginCache::new(client_cache_dir.clone());
+    let installed_s5 = install_mock_plugin_script(&client_cache, "plugin-socks5", socks5_script);
+    let mut cli_lock = ManifestLock {
+        manifest_epoch: 1,
+        installed: BTreeMap::new(),
+    };
+    cli_lock
+        .installed
+        .insert("plugin-socks5".to_owned(), installed_s5);
+    client_cache
+        .write_lock(&cli_lock)
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    // 1. Start outbound HTTPUpgrade client UDS bridge (acts as outbound-transport plugin).
+    let out_listener =
+        plugin_host::uds::bind_plugin_socket(&outbound_uds).unwrap_or_else(|e| panic!("{e}"));
+    let (out_shut_tx, mut out_shut_rx) = tokio::sync::watch::channel(false);
+    let out_task = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                _ = out_shut_rx.changed() => break,
+                res = out_listener.accept() => res,
+            };
+            let Ok((mut uds_stream, _)) = accept_res else {
+                break;
+            };
+            tokio::spawn(async move {
+                let Ok(meta) = OutboundDialMeta::read_from(&mut uds_stream).await else {
+                    return;
+                };
+                let Ok(mut tcp) =
+                    tokio::net::TcpStream::connect((meta.host.as_str(), meta.port)).await
+                else {
+                    return;
+                };
+                let req = format!(
+                    "GET /upgrade HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: httpupgrade\r\n\r\n",
+                    meta.sni
+                );
+                if tcp.write_all(req.as_bytes()).await.is_err() {
+                    return;
+                }
+                let mut hdr_buf = Vec::with_capacity(512);
+                let mut tmp = [0u8; 256];
+                let hdr_end = loop {
+                    let Ok(n) = tcp.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    if let Some(chunk) = tmp.get(..n) {
+                        hdr_buf.extend_from_slice(chunk);
+                    }
+                    if let Some(pos) = hdr_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    if hdr_buf.len() > 4096 {
+                        return;
+                    }
+                };
+                let hdr = hdr_buf.get(..hdr_end).unwrap_or(&[]);
+                if !hdr.starts_with(b"HTTP/1.1 101 ") {
+                    return;
+                }
+                if let Some(preread) = hdr_buf.get(hdr_end..)
+                    && !preread.is_empty()
+                    && uds_stream.write_all(preread).await.is_err()
+                {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut uds_stream, &mut tcp).await;
+            });
+        }
+    });
+
+    // 2. Start trojan-rs server declaratively with ONLY plugins.enabled = ["plugin-httpupgrade"].
+    let pw = "declarative-v3-pw";
+    let mut srv_cfg = AppConfig {
+        run_type: RunType::Server,
+        local_addr: "127.0.0.1".to_owned(),
+        local_port: server_tls_port,
+        password: vec![pw.into()],
+        ..Default::default()
+    };
+    srv_cfg.ssl.cert = cert_path;
+    srv_cfg.ssl.key = key_path;
+    srv_cfg.ssl.verify_hostname = false;
+    srv_cfg.plugins.enabled = vec!["plugin-httpupgrade".to_owned()];
+    srv_cfg.plugins.cache_dir = Some(server_cache_dir.to_string_lossy().into_owned());
+    srv_cfg.plugins.runtime_dir = Some(server_runtime_dir.to_string_lossy().into_owned());
+    srv_cfg.plugins.auto_fetch = false;
+    srv_cfg.plugins.plugin_configs.insert(
+        "plugin-httpupgrade".to_owned(),
+        serde_json::json!({
+            "listen": httpupgrade_addr.to_string(),
+            "path": "/upgrade"
+        }),
+    );
+
+    let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+    let srv = start_server(srv_cfg, shut_tx.clone())
+        .await
+        .unwrap_or_else(|e| panic!("start_server: {e}"));
+
+    // Wait for mock plugin-httpupgrade listener.
+    let mut hu_ready = false;
+    for _ in 0..80 {
+        if tokio::net::TcpStream::connect(httpupgrade_addr).await.is_ok() {
+            hu_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(hu_ready, "plugin-httpupgrade did not start listening");
+
+    // 3. Start trojan-rs client declaratively with ONLY plugins.enabled = ["plugin-socks5"].
+    let mut cli_cfg = AppConfig {
+        run_type: RunType::Client,
+        remote_addr: "127.0.0.1".to_owned(),
+        remote_port: httpupgrade_port,
+        password: vec![pw.into()],
+        ..Default::default()
+    };
+    cli_cfg.websocket.plain = true;
+    cli_cfg.plugins.enabled = vec!["plugin-socks5".to_owned()];
+    cli_cfg.plugins.cache_dir = Some(client_cache_dir.to_string_lossy().into_owned());
+    cli_cfg.plugins.runtime_dir = Some(client_runtime_dir.to_string_lossy().into_owned());
+    cli_cfg.plugins.auto_fetch = false;
+    cli_cfg.plugins.outbound_plugin_sock = Some(outbound_uds.to_string_lossy().into_owned());
+    cli_cfg.plugins.plugin_configs.insert(
+        "plugin-socks5".to_owned(),
+        serde_json::json!({
+            "listen": socks5_addr.to_string()
+        }),
+    );
+    assert!(cli_cfg.validate().is_ok(), "declarative client cfg must pass validate()");
+
+    let cli_task = tokio::spawn(async move {
+        run_client(cli_cfg, shut_rx)
+            .await
+            .unwrap_or_else(|e| panic!("run_client: {e}"));
+    });
+
+    // Wait for mock plugin-socks5 listener.
+    let mut s5_stream = None;
+    for _ in 0..80 {
+        if let Ok(s) = tokio::net::TcpStream::connect(socks5_addr).await {
+            s5_stream = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let mut s5 = s5_stream.unwrap_or_else(|| panic!("plugin-socks5 did not start listening"));
+
+    // 4. SOCKS5 Client -> trojan-rs Client -> HTTPUpgrade -> trojan-rs Server -> Echo Target.
+    s5.write_all(&[0x05, 0x01, 0x00])
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut greet_reply = [0u8; 2];
+    s5.read_exact(&mut greet_reply)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(greet_reply, [0x05, 0x00]);
+
+    let IpAddr::V4(echo_v4) = echo_addr.ip() else {
+        panic!("expected IPv4 echo addr");
+    };
+    let mut req = vec![0x05, 0x01, 0x00, 0x01];
+    req.extend_from_slice(&echo_v4.octets());
+    req.extend_from_slice(&echo_addr.port().to_be_bytes());
+    s5.write_all(&req).await.unwrap_or_else(|e| panic!("{e}"));
+    let mut conn_reply = [0u8; 10];
+    s5.read_exact(&mut conn_reply)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(conn_reply.get(..2), Some(&[0x05, 0x00][..]));
+
+    let payload = b"hello-declarative-v3";
+    s5.write_all(payload).await.unwrap_or_else(|e| panic!("{e}"));
+    s5.flush().await.unwrap_or_else(|e| panic!("{e}"));
+    let mut echo_reply = vec![0u8; payload.len()];
+    tokio::time::timeout(Duration::from_secs(5), s5.read_exact(&mut echo_reply))
+        .await
+        .unwrap_or_else(|_| panic!("echo round-trip timed out"))
+        .unwrap_or_else(|e| panic!("echo read failed: {e}"));
+    assert_eq!(echo_reply.as_slice(), payload);
+
+    drop(s5);
+    let _ = shut_tx.send(true);
+    let _ = out_shut_tx.send(true);
+    let _ = cli_task.await;
+    let _ = out_task.await;
     srv.shutdown_and_wait().await;
 }
