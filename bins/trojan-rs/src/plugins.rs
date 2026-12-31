@@ -178,19 +178,33 @@ mod enabled {
             }
 
             let cache = build_cache(cfg);
-            let mut lock = cache.read_lock()?.unwrap_or_default();
-            let mut missing = Vec::new();
-            for name in &enabled_names {
-                let cached_ok = match lock.installed.get(name) {
-                    Some(entry) => cache
-                        .verify_cached(&entry.name, &entry.version, &entry.target, &entry.sha256)
-                        .unwrap_or(false),
-                    None => false,
-                };
-                if !cached_ok {
-                    missing.push(name.clone());
+            let cache_for_check = cache.clone();
+            let names_for_check = enabled_names.clone();
+            let (mut lock, missing) = tokio::task::spawn_blocking(move || {
+                let lock = cache_for_check
+                    .read_lock()
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default();
+                let mut missing = Vec::new();
+                for name in &names_for_check {
+                    let cached_ok = match lock.installed.get(name) {
+                        Some(entry) => cache_for_check
+                            .verify_cached(
+                                &entry.name,
+                                &entry.version,
+                                &entry.target,
+                                &entry.sha256,
+                            )
+                            .unwrap_or(false),
+                        None => false,
+                    };
+                    if !cached_ok {
+                        missing.push(name.clone());
+                    }
                 }
-            }
+                Ok::<_, String>((lock, missing))
+            })
+            .await??;
 
             if !missing.is_empty() {
                 if !cfg.auto_fetch {
@@ -206,8 +220,20 @@ mod enabled {
                 let fetcher = PluginFetcher::new(source, keyring, env!("CARGO_PKG_VERSION"))
                     .with_target(current_target_triple())
                     .with_allow_downgrade(cfg.allow_downgrade);
-                let _installed = fetcher.sync_selected(&cache, &missing)?;
-                lock = cache.read_lock()?.unwrap_or_default();
+                let cache_for_sync = cache.clone();
+                let missing_for_sync = missing;
+                lock = tokio::task::spawn_blocking(move || {
+                    let _installed = fetcher
+                        .sync_selected(&cache_for_sync, &missing_for_sync)
+                        .map_err(|e| e.to_string())?;
+                    Ok::<_, String>(
+                        cache_for_sync
+                            .read_lock()
+                            .map_err(|e| e.to_string())?
+                            .unwrap_or_default(),
+                    )
+                })
+                .await??;
             }
 
             let explicit_rt = cfg
@@ -299,6 +325,7 @@ mod enabled {
                         config_json,
                     );
                     spec.payload_mode = payload_mode;
+                    spec.expected_sha256 = Some(entry.sha256.clone());
                     let supervisor = match PluginSupervisor::start(spec).await {
                         Ok(s) => s,
                         Err(e) => {

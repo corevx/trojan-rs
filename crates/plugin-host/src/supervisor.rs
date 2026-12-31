@@ -13,6 +13,8 @@ pub struct PluginProcessSpec {
     /// JSON configuration written over the held-open `stdin` lifelink pipe (NEVER via env var).
     pub config_json: String,
     pub payload_mode: Option<PayloadMode>,
+    /// Optional SHA-256 hex digest re-verified before every initial spawn and restart.
+    pub expected_sha256: Option<String>,
     pub ready_timeout: Duration,
     pub restart_backoff_base: Duration,
     pub restart_backoff_max: Duration,
@@ -33,6 +35,7 @@ impl PluginProcessSpec {
             sock_path,
             config_json: config_json.into(),
             payload_mode: None,
+            expected_sha256: None,
             ready_timeout: Duration::from_secs(5),
             restart_backoff_base: Duration::from_millis(200),
             restart_backoff_max: Duration::from_secs(10),
@@ -43,9 +46,12 @@ impl PluginProcessSpec {
 #[cfg(unix)]
 mod unix_impl {
     use std::fs;
+    use std::io::Read;
     use std::process::Stdio;
     use std::time::Duration;
 
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixStream;
     use tokio::process::{Child, ChildStdin, Command};
@@ -155,7 +161,40 @@ mod unix_impl {
         }
     }
 
+    fn verify_binary_file_sha256(
+        name: &str,
+        path: &std::path::Path,
+        expected_sha256: &str,
+    ) -> Result<(), PluginError> {
+        let mut file = fs::File::open(path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(chunk) = buf.get(..n) {
+                hasher.update(chunk);
+            }
+        }
+        let actual = hex::encode(hasher.finalize());
+        let expected = expected_sha256.trim().to_ascii_lowercase();
+        let eq = actual.as_bytes().ct_eq(expected.as_bytes());
+        if !bool::from(eq) {
+            return Err(PluginError::ChecksumMismatch {
+                name: name.to_owned(),
+                expected,
+                actual,
+            });
+        }
+        Ok(())
+    }
+
     async fn spawn_once(spec: &PluginProcessSpec) -> Result<(Child, Option<ChildStdin>), PluginError> {
+        if let Some(expected_sha256) = spec.expected_sha256.as_deref() {
+            verify_binary_file_sha256(&spec.name, &spec.bin_path, expected_sha256)?;
+        }
         if !spec.role.host_binds_socket() {
             match fs::remove_file(&spec.sock_path) {
                 Ok(()) => {}
@@ -269,7 +308,7 @@ mod unix_impl {
                 _ = shutdown_rx.changed() => {
                     // Close lifelink pipe first so compliant plugins exit cleanly.
                     drop(stdin_guard);
-                    match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+                    match tokio::time::timeout(Duration::from_secs(6), child.wait()).await {
                         Ok(_) => {}
                         Err(_) => {
                             let _ = child.kill().await;

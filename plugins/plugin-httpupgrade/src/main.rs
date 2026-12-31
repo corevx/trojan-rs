@@ -18,6 +18,8 @@ const MAX_CONCURRENT_CONNS: usize = 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Deserialize)]
 struct HttpUpgradeConfig {
@@ -130,6 +132,83 @@ async fn read_upgrade_header(
     Ok((buf, header_end))
 }
 
+async fn copy_bidirectional_idle<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle_timeout: Duration,
+) -> std::io::Result<()>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut a_read, mut a_write) = tokio::io::split(a);
+    let (mut b_read, mut b_write) = tokio::io::split(b);
+    let mut buf_a = vec![0u8; 16 * 1024];
+    let mut buf_b = vec![0u8; 16 * 1024];
+    let mut a_to_b_done = false;
+    let mut b_to_a_done = false;
+    let sleep = tokio::time::sleep(idle_timeout);
+    tokio::pin!(sleep);
+
+    loop {
+        if a_to_b_done && b_to_a_done {
+            return Ok(());
+        }
+        tokio::select! {
+            res = a_read.read(&mut buf_a), if !a_to_b_done => {
+                match res {
+                    Ok(0) => {
+                        let _ = b_write.shutdown().await;
+                        a_to_b_done = true;
+                    }
+                    Ok(n) => {
+                        sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                        if let Some(chunk) = buf_a.get(..n) {
+                            tokio::time::timeout(idle_timeout, b_write.write_all(chunk))
+                                .await
+                                .map_err(|_| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "bidirectional relay write idle timeout",
+                                    )
+                                })??;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            res = b_read.read(&mut buf_b), if !b_to_a_done => {
+                match res {
+                    Ok(0) => {
+                        let _ = a_write.shutdown().await;
+                        b_to_a_done = true;
+                    }
+                    Ok(n) => {
+                        sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                        if let Some(chunk) = buf_b.get(..n) {
+                            tokio::time::timeout(idle_timeout, a_write.write_all(chunk))
+                                .await
+                                .map_err(|_| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "bidirectional relay write idle timeout",
+                                    )
+                                })??;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            () = &mut sleep => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "bidirectional relay idle timeout",
+                ));
+            }
+        }
+    }
+}
+
 async fn handle_upgrade_conn(
     mut client: TcpStream,
     peer: SocketAddr,
@@ -143,15 +222,18 @@ async fn handle_upgrade_conn(
         .map_err(|_| "HTTP upgrade header read timed out")??;
 
     let (hdr_bytes, preread) = buf.split_at(header_end);
-    let hdr_str = std::str::from_utf8(hdr_bytes)?;
-    let Some(host_sni) = parse_upgrade_request(hdr_str, &expected_path) else {
+    // Non-UTF-8 headers cleanly fall through to fallback replay rather than dropping.
+    let host_sni_opt = std::str::from_utf8(hdr_bytes)
+        .ok()
+        .and_then(|hdr_str| parse_upgrade_request(hdr_str, &expected_path));
+    let Some(host_sni) = host_sni_opt else {
         if let Some(ref addr) = fallback_addr {
             let mut origin = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
                 .await
                 .map_err(|_| "fallback origin connect timed out")??;
             origin.write_all(&buf).await?;
             origin.flush().await?;
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut origin).await;
+            let _ = copy_bidirectional_idle(&mut client, &mut origin, FALLBACK_IDLE_TIMEOUT).await;
             return Ok(());
         }
         let _ = client
@@ -183,7 +265,7 @@ async fn handle_upgrade_conn(
             .await?;
         client.flush().await?;
 
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        let _ = copy_bidirectional_idle(&mut client, &mut upstream, TUNNEL_IDLE_TIMEOUT).await;
         Ok(())
     }
     #[cfg(not(unix))]

@@ -346,18 +346,31 @@ impl HotReloadCertResolver {
             let mut ticker = tokio::time::interval(interval);
             // Skip immediate first tick since we just loaded from disk.
             ticker.tick().await;
+            let mut last_error: Option<String> = None;
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
                         let r = Arc::clone(&resolver);
                         let res = tokio::task::spawn_blocking(move || r.reload_if_changed()).await;
                         match res {
-                            Ok(Ok(_)) => {}
+                            Ok(Ok(_)) => {
+                                if last_error.take().is_some() {
+                                    tracing::info!("TLS cert hot-reload recovered");
+                                }
+                            }
                             Ok(Err(err)) => {
-                                tracing::warn!(error = %err, "TLS cert hot-reload failed; keeping previous certificate");
+                                let msg = err.to_string();
+                                if last_error.as_deref() != Some(msg.as_str()) {
+                                    tracing::warn!(error = %msg, "TLS cert hot-reload failed; keeping previous certificate");
+                                    last_error = Some(msg);
+                                }
                             }
                             Err(join_err) => {
-                                tracing::warn!(error = %join_err, "TLS cert hot-reload task error");
+                                let msg = join_err.to_string();
+                                if last_error.as_deref() != Some(msg.as_str()) {
+                                    tracing::warn!(error = %msg, "TLS cert hot-reload task error");
+                                    last_error = Some(msg);
+                                }
                             }
                         }
                     }

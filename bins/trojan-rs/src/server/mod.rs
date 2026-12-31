@@ -35,6 +35,139 @@ use handshake::{handle_plain_ws_conn, handle_tls_conn};
 
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+struct NonReloadableSnapshot {
+    run_type: RunType,
+    local_addr: String,
+    local_port: u16,
+    websocket_enabled: bool,
+    websocket_plain: bool,
+    websocket_plain_addr: String,
+    websocket_plain_port: u16,
+    websocket_path: String,
+    max_handshake_concurrency: usize,
+    max_fallback_concurrency: usize,
+    max_active_connections: usize,
+    handshake_timeout_secs: u64,
+    connect_idle_timeout_secs: u64,
+    udp_idle_timeout_secs: u64,
+    mux_concurrency: usize,
+    mux_idle_timeout: u64,
+    reverse_enabled: bool,
+    reverse_idle_timeout: u64,
+    reverse_stream_buffer: usize,
+    reverse_max_conns_per_port: usize,
+    plugins_enabled: Vec<String>,
+    plugins_repo: String,
+    plugins_tag: Option<String>,
+    plugins_mirror_url: Option<String>,
+    plugins_inbound_count: usize,
+}
+
+impl NonReloadableSnapshot {
+    fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            run_type: cfg.run_type,
+            local_addr: cfg.local_addr.clone(),
+            local_port: cfg.local_port,
+            websocket_enabled: cfg.websocket.enabled,
+            websocket_plain: cfg.websocket.plain,
+            websocket_plain_addr: cfg.websocket.plain_addr.clone(),
+            websocket_plain_port: cfg.websocket.plain_port,
+            websocket_path: cfg.websocket.normalized_path().to_owned(),
+            max_handshake_concurrency: cfg.max_handshake_concurrency,
+            max_fallback_concurrency: cfg.max_fallback_concurrency,
+            max_active_connections: cfg.max_active_connections,
+            handshake_timeout_secs: cfg.handshake_timeout_secs,
+            connect_idle_timeout_secs: cfg.connect_idle_timeout_secs,
+            udp_idle_timeout_secs: cfg.udp_idle_timeout_secs,
+            mux_concurrency: cfg.mux.concurrency,
+            mux_idle_timeout: cfg.mux.idle_timeout,
+            reverse_enabled: cfg.reverse.enabled,
+            reverse_idle_timeout: cfg.reverse.idle_timeout,
+            reverse_stream_buffer: cfg.reverse.stream_buffer,
+            reverse_max_conns_per_port: cfg.reverse.max_conns_per_port,
+            plugins_enabled: cfg.plugins.enabled.clone(),
+            plugins_repo: cfg.plugins.repo.clone(),
+            plugins_tag: cfg.plugins.tag.clone(),
+            plugins_mirror_url: cfg.plugins.mirror_url.clone(),
+            plugins_inbound_count: cfg.plugins.inbound_plugins.len(),
+        }
+    }
+
+    fn diff(&self, cfg: &AppConfig) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        if self.run_type != cfg.run_type {
+            changed.push("run_type");
+        }
+        if self.local_addr != cfg.local_addr {
+            changed.push("local_addr");
+        }
+        if self.local_port != cfg.local_port {
+            changed.push("local_port");
+        }
+        if self.websocket_enabled != cfg.websocket.enabled {
+            changed.push("websocket.enabled");
+        }
+        if self.websocket_plain != cfg.websocket.plain {
+            changed.push("websocket.plain");
+        }
+        if self.websocket_plain_addr != cfg.websocket.plain_addr {
+            changed.push("websocket.plain_addr");
+        }
+        if self.websocket_plain_port != cfg.websocket.plain_port {
+            changed.push("websocket.plain_port");
+        }
+        if self.websocket_path != cfg.websocket.normalized_path() {
+            changed.push("websocket.path");
+        }
+        if self.max_handshake_concurrency != cfg.max_handshake_concurrency {
+            changed.push("max_handshake_concurrency");
+        }
+        if self.max_fallback_concurrency != cfg.max_fallback_concurrency {
+            changed.push("max_fallback_concurrency");
+        }
+        if self.max_active_connections != cfg.max_active_connections {
+            changed.push("max_active_connections");
+        }
+        if self.handshake_timeout_secs != cfg.handshake_timeout_secs {
+            changed.push("handshake_timeout_secs");
+        }
+        if self.connect_idle_timeout_secs != cfg.connect_idle_timeout_secs {
+            changed.push("connect_idle_timeout_secs");
+        }
+        if self.udp_idle_timeout_secs != cfg.udp_idle_timeout_secs {
+            changed.push("udp_idle_timeout_secs");
+        }
+        if self.mux_concurrency != cfg.mux.concurrency {
+            changed.push("mux.concurrency");
+        }
+        if self.mux_idle_timeout != cfg.mux.idle_timeout {
+            changed.push("mux.idle_timeout");
+        }
+        if self.reverse_enabled != cfg.reverse.enabled {
+            changed.push("reverse.enabled");
+        }
+        if self.reverse_idle_timeout != cfg.reverse.idle_timeout {
+            changed.push("reverse.idle_timeout");
+        }
+        if self.reverse_stream_buffer != cfg.reverse.stream_buffer {
+            changed.push("reverse.stream_buffer");
+        }
+        if self.reverse_max_conns_per_port != cfg.reverse.max_conns_per_port {
+            changed.push("reverse.max_conns_per_port");
+        }
+        if self.plugins_enabled != cfg.plugins.enabled
+            || self.plugins_repo != cfg.plugins.repo
+            || self.plugins_tag != cfg.plugins.tag
+            || self.plugins_mirror_url != cfg.plugins.mirror_url
+            || self.plugins_inbound_count != cfg.plugins.inbound_plugins.len()
+        {
+            changed.push("plugins");
+        }
+        changed
+    }
+}
+
 /// Handle for an active server instance (used by CLI and integration tests).
 pub struct RunningServer {
     pub tls_addr: Option<SocketAddr>,
@@ -45,6 +178,7 @@ pub struct RunningServer {
     control_auth: Option<Arc<ControlAuthClient>>,
     policy: HotSwap<ReloadablePolicy>,
     dialer: Arc<DirectDialer>,
+    startup_snapshot: NonReloadableSnapshot,
     shutdown_tx: watch::Sender<bool>,
     accept_threads: Vec<std::thread::JoinHandle<()>>,
     bg_tasks: Vec<JoinHandle<()>>,
@@ -82,6 +216,14 @@ impl RunningServer {
             auth_client.clear_cache();
         }
         self.metrics.inc_reload();
+
+        let changed_non_reloadable = self.startup_snapshot.diff(cfg);
+        if !changed_non_reloadable.is_empty() {
+            tracing::warn!(
+                fields = ?changed_non_reloadable,
+                "non-reloadable configuration fields changed; restart required to apply"
+            );
+        }
 
         tracing::info!(
             users = user_count,
@@ -131,6 +273,7 @@ pub(crate) struct ServerLimits {
     pub(crate) handshake_sem: Arc<Semaphore>,
     pub(crate) fallback_sem: Arc<Semaphore>,
     pub(crate) active_conn_sem: Arc<Semaphore>,
+    pub(crate) outbound_dial_sem: Arc<Semaphore>,
 }
 
 pub(crate) struct ServerTimeouts {
@@ -177,9 +320,17 @@ fn build_reloadable_policy(
         let secret = SecretString::from(pw.to_owned());
         auth.add_password(&secret);
     }
+    let mut forward_auth = Authenticator::new();
+    for pw in &cfg.password {
+        if !pw.is_empty() {
+            let secret = SecretString::from(pw.expose().to_owned());
+            forward_auth.add_password(&secret);
+        }
+    }
     let plain_http_response = Arc::new(cfg.load_plain_http_response()?);
     Ok(ReloadablePolicy {
         auth: Arc::new(auth),
+        forward_auth: Arc::new(forward_auth),
         ip_quota,
         fallback_target: cfg.fallback_target(),
         plain_http_response,
@@ -363,6 +514,8 @@ async fn start_server_with_runtime(
         .and_then(|rt| rt.control_metrics_sock())
         .map(Path::to_path_buf);
 
+    let outbound_dial_limit = cfg.max_active_connections.saturating_mul(2).max(1024);
+    let startup_snapshot = NonReloadableSnapshot::from_config(&cfg);
     let state = Arc::new(ServerState {
         policy: policy.clone(),
         dialer: Arc::clone(&dialer),
@@ -371,6 +524,7 @@ async fn start_server_with_runtime(
             handshake_sem: Arc::new(Semaphore::new(cfg.max_handshake_concurrency)),
             fallback_sem: Arc::new(Semaphore::new(cfg.max_fallback_concurrency)),
             active_conn_sem: Arc::new(Semaphore::new(cfg.max_active_connections)),
+            outbound_dial_sem: Arc::new(Semaphore::new(outbound_dial_limit)),
         },
         timeouts: ServerTimeouts {
             handshake: handshake_timeout,
@@ -684,6 +838,7 @@ async fn start_server_with_runtime(
         control_auth,
         policy,
         dialer,
+        startup_snapshot,
         shutdown_tx,
         accept_threads,
         bg_tasks,

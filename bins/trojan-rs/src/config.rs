@@ -437,7 +437,7 @@ pub struct TransportPluginConfig {
     pub env: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct MuxConfig {
     pub enabled: bool,
@@ -450,6 +450,19 @@ pub struct MuxConfig {
     pub frame_max: usize,
     #[serde(alias = "keepalive-jitter")]
     pub keepalive_jitter: f64,
+}
+
+impl Default for MuxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle_timeout: 0,
+            concurrency: 64,
+            frame_min: 0,
+            frame_max: 0,
+            keepalive_jitter: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -510,7 +523,7 @@ impl Default for PluginsConfig {
             enabled: Vec::new(),
             cache_dir: None,
             runtime_dir: None,
-            repo: "toimc/trojan-rs".to_owned(),
+            repo: "corevx/trojan-rs".to_owned(),
             tag: None,
             mirror_url: None,
             auto_fetch: true,
@@ -685,6 +698,9 @@ impl AppConfig {
                 self.shaping.keepalive_jitter = self.mux.keepalive_jitter;
             }
         }
+        if self.mux.concurrency == 0 {
+            self.mux.concurrency = 64;
+        }
         if self.reverse.default_bind_host.is_empty() {
             self.reverse.default_bind_host = "127.0.0.1".to_string();
         }
@@ -731,6 +747,11 @@ impl AppConfig {
         if !(0.0..1.0).contains(&self.shaping.keepalive_jitter) {
             return Err(ConfigError::Invalid(
                 "shaping.keepalive_jitter must be in [0.0, 1.0)".to_string(),
+            ));
+        }
+        if self.mux.concurrency > 1024 {
+            return Err(ConfigError::Invalid(
+                "mux.concurrency must be <= 1024".to_string(),
             ));
         }
         if self.reverse.stream_buffer > i32::MAX as usize {
@@ -903,6 +924,14 @@ impl AppConfig {
     /// Returns non-fatal configuration warnings (privileged ports, unsupported fields, insecure TLS).
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.websocket.enabled
+            && self.ssl.alpn.iter().any(|p| p.eq_ignore_ascii_case("h2"))
+        {
+            out.push(
+                "websocket.enabled is true while ssl.alpn contains 'h2'; HTTP/1.1 Upgrade requires 'http/1.1' ALPN"
+                    .to_string(),
+            );
+        }
         if !self.ssl.key_password.is_empty() {
             out.push("ssl.key_password is not supported; use an unencrypted PEM private key".to_string());
         }

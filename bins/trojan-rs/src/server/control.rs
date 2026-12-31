@@ -36,6 +36,8 @@ struct AuthUdsRequest<'a> {
 #[derive(Debug, Deserialize)]
 struct AuthUdsResponse {
     allow: bool,
+    #[serde(default)]
+    transient: bool,
 }
 
 /// Error category for external `control-auth` UDS queries.
@@ -45,6 +47,7 @@ enum ControlAuthError {
     Io(std::io::Error),
     Timeout,
     Protocol(String),
+    Transient,
 }
 
 struct AuthCacheState {
@@ -244,6 +247,10 @@ impl ControlAuthClient {
                         error = %msg,
                         "control-auth UDS protocol error (fail-closed, not cached)"
                     ),
+                    ControlAuthError::Transient => tracing::debug!(
+                        sock = %self.sock_path.display(),
+                        "control-auth UDS returned transient error (fail-closed, not cached)"
+                    ),
                 }
                 false
             }
@@ -287,6 +294,9 @@ impl ControlAuthClient {
             }
             let parsed: AuthUdsResponse = serde_json::from_str(resp_line.trim())
                 .map_err(|e| ControlAuthError::Protocol(e.to_string()))?;
+            if parsed.transient {
+                return Err(ControlAuthError::Transient);
+            }
             Ok(parsed.allow)
         })
         .await;
@@ -581,5 +591,31 @@ mod tests {
         let denied_hash = UserHash::from_password("unknown-user");
         assert!(!client.check_hash(&denied_hash).await);
         assert_eq!(client.cache_lookup(denied_hash.expose_str(), Instant::now()), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_auth_transient_response_skips_negative_cache() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let sock = dir.path().join("auth-transient.sock");
+        let listener = UnixListener::bind(&sock).unwrap_or_else(|e| panic!("bind: {e}"));
+
+        let user_hash = UserHash::from_password("transient-user");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap_or_else(|e| panic!("accept: {e}"));
+            let (r, mut w) = stream.into_split();
+            let mut line = String::new();
+            let _ = BufReader::new(r).read_line(&mut line).await;
+            let _ = w.write_all(br#"{"allow":false,"transient":true}"#).await;
+            let _ = w.write_all(b"\n").await;
+        });
+
+        let client = ControlAuthClient::new(sock);
+        assert!(!client.check_hash(&user_hash).await);
+        assert_eq!(client.cache_lookup(user_hash.expose_str(), Instant::now()), None);
+        let _ = server.await;
     }
 }

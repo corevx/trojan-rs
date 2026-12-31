@@ -205,6 +205,7 @@ jobs:
           manifest = {
               "manifest_epoch": max(1, int(time.time())),
               "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "repo": os.environ["GITHUB_REPOSITORY"],
               "plugins": plugins,
           }
           out_path = assets_dir / "manifest.json"

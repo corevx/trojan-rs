@@ -53,6 +53,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /src/target/release/trojan-rs /usr/local/bin/trojan-rs
 
+# Note: file capability cap_net_bind_service=+ep on trojan-rs is NOT inherited
+# by external plugin child processes and is stripped when running with
+# --security-opt=no-new-privileges:true. External inbound plugins should bind
+# unprivileged ports (>=1024), or pass --cap-add=NET_BIND_SERVICE to docker run.
 RUN setcap 'cap_net_bind_service=+ep' /usr/local/bin/trojan-rs \
     && mkdir -p /etc/trojan-rs /var/lib/trojan-rs/plugins /var/lib/trojan-rs/run \
     && chown -R root:trojan /etc/trojan-rs \

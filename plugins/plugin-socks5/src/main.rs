@@ -17,6 +17,7 @@ const MAX_CONCURRENT_CONNS: usize = 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Deserialize)]
 struct Socks5Config {
@@ -100,6 +101,83 @@ async fn socks5_handshake(
     Ok(TargetAddr { addr, port })
 }
 
+async fn copy_bidirectional_idle<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle_timeout: Duration,
+) -> std::io::Result<()>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut a_read, mut a_write) = tokio::io::split(a);
+    let (mut b_read, mut b_write) = tokio::io::split(b);
+    let mut buf_a = vec![0u8; 16 * 1024];
+    let mut buf_b = vec![0u8; 16 * 1024];
+    let mut a_to_b_done = false;
+    let mut b_to_a_done = false;
+    let sleep = tokio::time::sleep(idle_timeout);
+    tokio::pin!(sleep);
+
+    loop {
+        if a_to_b_done && b_to_a_done {
+            return Ok(());
+        }
+        tokio::select! {
+            res = a_read.read(&mut buf_a), if !a_to_b_done => {
+                match res {
+                    Ok(0) => {
+                        let _ = b_write.shutdown().await;
+                        a_to_b_done = true;
+                    }
+                    Ok(n) => {
+                        sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                        if let Some(chunk) = buf_a.get(..n) {
+                            tokio::time::timeout(idle_timeout, b_write.write_all(chunk))
+                                .await
+                                .map_err(|_| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "bidirectional relay write idle timeout",
+                                    )
+                                })??;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            res = b_read.read(&mut buf_b), if !b_to_a_done => {
+                match res {
+                    Ok(0) => {
+                        let _ = a_write.shutdown().await;
+                        b_to_a_done = true;
+                    }
+                    Ok(n) => {
+                        sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                        if let Some(chunk) = buf_b.get(..n) {
+                            tokio::time::timeout(idle_timeout, a_write.write_all(chunk))
+                                .await
+                                .map_err(|_| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "bidirectional relay write idle timeout",
+                                    )
+                                })??;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            () = &mut sleep => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "bidirectional relay idle timeout",
+                ));
+            }
+        }
+    }
+}
+
 /// Minimal SOCKS5 CONNECT handler forwarding target + stream as Trojan tail over UDS.
 async fn handle_socks5_conn(
     mut client: TcpStream,
@@ -149,7 +227,7 @@ async fn handle_socks5_conn(
         .await
         .map_err(|_| "SOCKS5 reply timed out")??;
 
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        let _ = copy_bidirectional_idle(&mut client, &mut upstream, TUNNEL_IDLE_TIMEOUT).await;
         Ok(())
     }
     #[cfg(not(unix))]

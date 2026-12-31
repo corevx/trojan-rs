@@ -221,15 +221,15 @@ fn cache_atomic_write_lock_and_clean() {
 
 #[test]
 fn release_source_uses_static_github_urls() {
-    let latest = ReleaseSource::github_latest("toimc/trojan-rs");
+    let latest = ReleaseSource::github_latest("corevx/trojan-rs");
     assert_eq!(
         latest.asset_url("manifest.json"),
-        "https://github.com/toimc/trojan-rs/releases/latest/download/manifest.json"
+        "https://github.com/corevx/trojan-rs/releases/latest/download/manifest.json"
     );
-    let tagged = ReleaseSource::github_tag("toimc/trojan-rs", "plugins-v1.0.0");
+    let tagged = ReleaseSource::github_tag("corevx/trojan-rs", "plugins-v1.0.0");
     assert_eq!(
         tagged.asset_url("plugin-utls"),
-        "https://github.com/toimc/trojan-rs/releases/download/plugins-v1.0.0/plugin-utls"
+        "https://github.com/corevx/trojan-rs/releases/download/plugins-v1.0.0/plugin-utls"
     );
     let mirror = ReleaseSource::custom_base("https://mirror.example/plugins/");
     assert_eq!(

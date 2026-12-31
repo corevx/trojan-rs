@@ -415,7 +415,7 @@ mod tests {
             manifest_epoch: 1,
             generated_at: None,
             expires_at: Some("2026-01-01T00:00:00Z".to_owned()),
-            repo: Some("toimc/trojan-rs".to_owned()),
+            repo: Some("corevx/trojan-rs".to_owned()),
             plugins: vec![PluginEntry {
                 name: "plugin-socks5".to_owned(),
                 version: "0.1.0".to_owned(),
