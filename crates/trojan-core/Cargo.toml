@@ -1,0 +1,15 @@
+[package]
+name = "trojan-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+tracing.workspace = true
+transport-tls.workspace = true
+trojan-proto.workspace = true
+ws-lite.workspace = true

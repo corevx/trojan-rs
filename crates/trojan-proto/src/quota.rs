@@ -53,6 +53,21 @@ impl IpQuotaTracker {
         }
     }
 
+    /// Updates the default distinct-IP limit in place while preserving active IP counts.
+    ///
+    /// Note: connections admitted while `default_limit == 0` hold no-op guards and are
+    /// not retroactively counted if the limit later becomes non-zero.
+    pub fn set_default_limit(&self, limit: usize) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.default_limit = limit;
+        let has_nonzero_override = inner
+            .users
+            .values()
+            .any(|state| state.limit.is_some_and(|l| l > 0));
+        self.unlimited
+            .store(limit == 0 && !has_nonzero_override, Ordering::Release);
+    }
+
     /// Overrides the distinct-IP limit for a specific user (`0` = unlimited).
     pub fn set_user_limit(&self, user: &UserHash, limit: usize) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

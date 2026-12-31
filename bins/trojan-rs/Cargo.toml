@@ -30,6 +30,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 transport-tls.workspace = true
+trojan-core.workspace = true
 trojan-proto.workspace = true
 ws-lite.workspace = true
 zeroize.workspace = true

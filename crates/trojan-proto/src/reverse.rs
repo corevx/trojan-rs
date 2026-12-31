@@ -435,6 +435,56 @@ impl PortRegistry {
         }
     }
 
+    /// Atomically replaces all reverse user ACL entries while preserving valid
+    /// active port ownership and listener counts (used by zero-drop config hot-reload).
+    ///
+    /// Duplicate `UserHash` entries are deduplicated with **last-wins** semantics,
+    /// matching [`Self::set_user_acl`]. Any existing bound port whose owner was
+    /// removed from the ACL or no longer allowed to bind that port is evicted and
+    /// signaled via its `preempt_tx` channel after releasing the registry lock.
+    ///
+    /// Returns the number of evicted port sessions.
+    pub fn replace_all_acls(&self, new_acls: Vec<(UserHash, ReverseUserAcl)>) -> usize {
+        let mut deduped: Vec<(UserHash, ReverseUserAcl)> = Vec::with_capacity(new_acls.len());
+        for (user, acl) in new_acls {
+            if let Some((_, existing)) = deduped.iter_mut().find(|(h, _)| *h == user) {
+                *existing = acl;
+            } else {
+                deduped.push((user, acl));
+            }
+        }
+        let evicted_txs = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.acls = deduped;
+
+            let revoked_ports: Vec<u16> = inner
+                .port_owner
+                .iter()
+                .filter_map(|(&port, owner)| {
+                    let allowed = Self::find_acl(&inner.acls, &owner.user)
+                        .is_some_and(|acl| acl.allows(port));
+                    (!allowed).then_some(port)
+                })
+                .collect();
+
+            let mut txs = Vec::with_capacity(revoked_ports.len());
+            for port in revoked_ports {
+                if let Some(removed) = inner.port_owner.remove(&port) {
+                    Self::dec_user_listener(&mut inner.user_listeners, &removed.user);
+                    if let Some(tx) = removed.preempt_tx {
+                        txs.push(tx);
+                    }
+                }
+            }
+            txs
+        };
+        let evicted = evicted_txs.len();
+        for tx in evicted_txs {
+            let _ = tx.send(true);
+        }
+        evicted
+    }
+
     /// Returns a cloned copy of the user's ACL (constant-time scan across ACL list).
     pub fn get_user_acl(&self, user: &UserHash) -> Option<ReverseUserAcl> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

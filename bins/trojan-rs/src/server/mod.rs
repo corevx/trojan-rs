@@ -4,7 +4,7 @@ mod proxy;
 mod reverse;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,6 +17,7 @@ use tokio_rustls::TlsAcceptor;
 
 use smux_shaped::ShapingConfig as SmuxShapingConfig;
 use transport_tls::{HotReloadCertResolver, ServerTlsOptions, TlsMinVersion, build_server_config};
+use trojan_core::{DirectDialer, HotSwap, ReloadablePolicy};
 use trojan_proto::{
     Authenticator, DEFAULT_MAX_LISTENER_CONNS, IpQuotaTracker, PortRegistry, ReverseUserAcl,
     SniffConfig, UserHash, parse_port_ranges,
@@ -37,6 +38,8 @@ pub struct RunningServer {
     pub plain_ws_addr: Option<SocketAddr>,
     pub cert_resolver: Option<Arc<HotReloadCertResolver>>,
     pub registry: Arc<PortRegistry>,
+    policy: HotSwap<ReloadablePolicy>,
+    dialer: Arc<DirectDialer>,
     shutdown_tx: watch::Sender<bool>,
     accept_threads: Vec<std::thread::JoinHandle<()>>,
     bg_tasks: Vec<JoinHandle<()>>,
@@ -46,6 +49,36 @@ pub struct RunningServer {
 impl RunningServer {
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Hot-reloads passwords, reverse user ACLs, IP quota limit, fallback target,
+    /// static HTTP response, and egress SSRF policy without dropping active connections.
+    ///
+    /// Listener addresses, TLS ports, and transport modes remain bound as started.
+    /// If `cfg.validate()` or ACL/file parsing fails, the current policy stays intact.
+    pub fn reload_from_config(
+        &self,
+        cfg: &AppConfig,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        cfg.validate()?;
+        let new_acls = build_reverse_acls(cfg)?;
+        let existing_quota = Arc::clone(&self.policy.load().ip_quota);
+        let new_policy = build_reloadable_policy(cfg, Arc::clone(&existing_quota))?;
+        let user_count = new_policy.auth.len();
+        let acl_count = new_acls.len();
+
+        existing_quota.set_default_limit(cfg.ip_limit);
+        let evicted_ports = self.registry.replace_all_acls(new_acls);
+        let _prev = self.policy.store(Arc::new(new_policy));
+        self.dialer.dns().clear();
+
+        tracing::info!(
+            users = user_count,
+            reverse_acls = acl_count,
+            evicted_reverse_ports = evicted_ports,
+            "server policy hot-reloaded with zero connection drops"
+        );
+        Ok(())
     }
 
     pub async fn wait(self) {
@@ -79,55 +112,68 @@ impl RunningServer {
     }
 }
 
-pub(crate) struct ServerState {
-    pub(crate) auth: Arc<Authenticator>,
-    pub(crate) registry: Arc<PortRegistry>,
-    pub(crate) ip_quota: Arc<IpQuotaTracker>,
+pub(crate) struct ServerLimits {
     pub(crate) handshake_sem: Arc<Semaphore>,
     pub(crate) fallback_sem: Arc<Semaphore>,
     pub(crate) active_conn_sem: Arc<Semaphore>,
-    pub(crate) handshake_timeout: Duration,
-    pub(crate) connect_idle_timeout: Option<Duration>,
-    pub(crate) udp_idle_timeout: Option<Duration>,
-    pub(crate) mux_idle_timeout: Option<Duration>,
-    pub(crate) mux_smux_idle_timeout: u64,
+}
+
+pub(crate) struct ServerTimeouts {
+    pub(crate) handshake: Duration,
+    pub(crate) connect_idle: Option<Duration>,
+    pub(crate) udp_idle: Option<Duration>,
+    pub(crate) mux_idle: Option<Duration>,
+    pub(crate) mux_smux_idle: u64,
+}
+
+pub(crate) struct ServerReverseSettings {
+    pub(crate) enabled: bool,
+    pub(crate) only: bool,
+    pub(crate) idle_timeout: u64,
+    pub(crate) stream_buffer: usize,
+    pub(crate) stream_idle: Option<Duration>,
+    pub(crate) max_conns_per_port: usize,
+    pub(crate) shaping: SmuxShapingConfig,
+}
+
+pub(crate) struct ServerState {
+    pub(crate) policy: HotSwap<ReloadablePolicy>,
+    pub(crate) dialer: Arc<DirectDialer>,
+    pub(crate) registry: Arc<PortRegistry>,
+    pub(crate) limits: ServerLimits,
+    pub(crate) timeouts: ServerTimeouts,
+    pub(crate) reverse_cfg: ServerReverseSettings,
     pub(crate) mux_concurrency: Option<usize>,
     pub(crate) sniff_cfg: SniffConfig,
     pub(crate) ws_enabled: bool,
     pub(crate) ws_cfg: WsServerConfig,
-    pub(crate) fallback_target: Option<String>,
-    pub(crate) plain_http_response: Arc<Vec<u8>>,
-    pub(crate) reverse_only: bool,
-    pub(crate) egress_block_private: bool,
-    pub(crate) reverse_enabled: bool,
-    pub(crate) reverse_idle_timeout: u64,
-    pub(crate) reverse_stream_buffer: usize,
-    pub(crate) reverse_stream_idle: Option<Duration>,
-    pub(crate) reverse_max_conns_per_port: usize,
-    pub(crate) shaping: SmuxShapingConfig,
     pub(crate) next_session_id: AtomicU64,
     pub(crate) shutdown_rx: watch::Receiver<bool>,
 }
 
-/// Start server listeners and return a `RunningServer` handle immediately once bound.
-pub async fn start_server(
-    cfg: AppConfig,
-    shutdown_tx: watch::Sender<bool>,
-) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    cfg.validate()?;
-    let shutdown_rx = shutdown_tx.subscribe();
-
+fn build_reloadable_policy(
+    cfg: &AppConfig,
+    ip_quota: Arc<IpQuotaTracker>,
+) -> Result<ReloadablePolicy, Box<dyn std::error::Error + Send + Sync>> {
     let mut auth = Authenticator::new();
     for pw in cfg.all_passwords() {
         let secret = SecretString::from(pw.to_owned());
         auth.add_password(&secret);
     }
+    let plain_http_response = Arc::new(cfg.load_plain_http_response()?);
+    Ok(ReloadablePolicy {
+        auth: Arc::new(auth),
+        ip_quota,
+        fallback_target: cfg.fallback_target(),
+        plain_http_response,
+        egress_block_private: cfg.egress_block_private,
+    })
+}
 
-    // Honor configured `preempt_min_interval_secs` explicitly (no silent .min(10) clamp).
-    let cooldown = Duration::from_secs(cfg.reverse.preempt_min_interval_secs);
-    let alert_window = Duration::from_secs(cfg.reverse.preempt_min_interval_secs.max(60));
-    let registry = Arc::new(PortRegistry::with_preempt_policy(alert_window, cooldown));
-
+fn build_reverse_acls(
+    cfg: &AppConfig,
+) -> Result<Vec<(UserHash, ReverseUserAcl)>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut out = Vec::with_capacity(cfg.reverse.users.len());
     for u in &cfg.reverse.users {
         let ranges = parse_port_ranges(&u.allow_ports)?;
         let bind_host = if u.bind_host.is_empty() {
@@ -142,7 +188,7 @@ pub async fn start_server(
         };
         let same_user_preempt = u.same_user_preempt.unwrap_or(cfg.reverse.same_user_preempt);
         let user_hash = UserHash::from_password(u.password.expose());
-        registry.set_user_acl(
+        out.push((
             user_hash,
             ReverseUserAcl {
                 bind_host,
@@ -150,13 +196,33 @@ pub async fn start_server(
                 allow_ports: ranges,
                 same_user_preempt,
             },
-        );
+        ));
     }
+    Ok(out)
+}
 
-    let plain_http_response = Arc::new(cfg.load_plain_http_response()?);
+/// Start server listeners and return a `RunningServer` handle immediately once bound.
+pub async fn start_server(
+    cfg: AppConfig,
+    shutdown_tx: watch::Sender<bool>,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    cfg.validate()?;
+    let shutdown_rx = shutdown_tx.subscribe();
+
+    let initial_policy =
+        build_reloadable_policy(&cfg, Arc::new(IpQuotaTracker::new(cfg.ip_limit)))?;
+    let policy = HotSwap::new(Arc::new(initial_policy));
+    let dialer = Arc::new(DirectDialer::default());
+
+    // Honor configured `preempt_min_interval_secs` explicitly (no silent .min(10) clamp).
+    let cooldown = Duration::from_secs(cfg.reverse.preempt_min_interval_secs);
+    let alert_window = Duration::from_secs(cfg.reverse.preempt_min_interval_secs.max(60));
+    let registry = Arc::new(PortRegistry::with_preempt_policy(alert_window, cooldown));
+    registry.replace_all_acls(build_reverse_acls(&cfg)?);
+
     let handshake_timeout = Duration::from_secs(cfg.handshake_timeout_secs);
-    let connect_idle_timeout =
-        (cfg.connect_idle_timeout_secs > 0).then(|| Duration::from_secs(cfg.connect_idle_timeout_secs));
+    let connect_idle_timeout = (cfg.connect_idle_timeout_secs > 0)
+        .then(|| Duration::from_secs(cfg.connect_idle_timeout_secs));
     let udp_idle_timeout =
         (cfg.udp_idle_timeout_secs > 0).then(|| Duration::from_secs(cfg.udp_idle_timeout_secs));
     let mux_idle_timeout = (cfg.mux.idle_timeout > 0)
@@ -183,17 +249,41 @@ pub async fn start_server(
     };
 
     let state = Arc::new(ServerState {
-        auth: Arc::new(auth),
+        policy: policy.clone(),
+        dialer: Arc::clone(&dialer),
         registry: Arc::clone(&registry),
-        ip_quota: Arc::new(IpQuotaTracker::new(cfg.ip_limit)),
-        handshake_sem: Arc::new(Semaphore::new(cfg.max_handshake_concurrency)),
-        fallback_sem: Arc::new(Semaphore::new(cfg.max_fallback_concurrency)),
-        active_conn_sem: Arc::new(Semaphore::new(cfg.max_active_connections)),
-        handshake_timeout,
-        connect_idle_timeout,
-        udp_idle_timeout,
-        mux_idle_timeout,
-        mux_smux_idle_timeout,
+        limits: ServerLimits {
+            handshake_sem: Arc::new(Semaphore::new(cfg.max_handshake_concurrency)),
+            fallback_sem: Arc::new(Semaphore::new(cfg.max_fallback_concurrency)),
+            active_conn_sem: Arc::new(Semaphore::new(cfg.max_active_connections)),
+        },
+        timeouts: ServerTimeouts {
+            handshake: handshake_timeout,
+            connect_idle: connect_idle_timeout,
+            udp_idle: udp_idle_timeout,
+            mux_idle: mux_idle_timeout,
+            mux_smux_idle: mux_smux_idle_timeout,
+        },
+        reverse_cfg: ServerReverseSettings {
+            enabled: cfg.reverse.enabled || reverse_only,
+            only: reverse_only,
+            idle_timeout: cfg.reverse.idle_timeout,
+            stream_buffer: cfg.reverse.stream_buffer.max(65_536),
+            stream_idle: cfg
+                .reverse
+                .effective_stream_idle_secs()
+                .map(Duration::from_secs),
+            max_conns_per_port: if cfg.reverse.max_conns_per_port == 0 {
+                DEFAULT_MAX_LISTENER_CONNS
+            } else {
+                cfg.reverse.max_conns_per_port
+            },
+            shaping: SmuxShapingConfig {
+                frame_min: cfg.shaping.frame_min,
+                frame_max: cfg.shaping.frame_max,
+                keepalive_jitter: cfg.shaping.keepalive_jitter,
+            },
+        },
         mux_concurrency,
         sniff_cfg: SniffConfig {
             sniff_window: Duration::from_millis(2500),
@@ -201,27 +291,6 @@ pub async fn start_server(
         },
         ws_enabled: cfg.websocket.enabled,
         ws_cfg,
-        fallback_target: cfg.fallback_target(),
-        plain_http_response,
-        reverse_only,
-        egress_block_private: cfg.egress_block_private,
-        reverse_enabled: cfg.reverse.enabled || reverse_only,
-        reverse_idle_timeout: cfg.reverse.idle_timeout,
-        reverse_stream_buffer: cfg.reverse.stream_buffer.max(65_536),
-        reverse_stream_idle: cfg
-            .reverse
-            .effective_stream_idle_secs()
-            .map(Duration::from_secs),
-        reverse_max_conns_per_port: if cfg.reverse.max_conns_per_port == 0 {
-            DEFAULT_MAX_LISTENER_CONNS
-        } else {
-            cfg.reverse.max_conns_per_port
-        },
-        shaping: SmuxShapingConfig {
-            frame_min: cfg.shaping.frame_min,
-            frame_max: cfg.shaping.frame_max,
-            keepalive_jitter: cfg.shaping.keepalive_jitter,
-        },
         next_session_id: AtomicU64::new(1),
         shutdown_rx: shutdown_rx.clone(),
     });
@@ -243,7 +312,7 @@ pub async fn start_server(
         tracing::info!(
             addr = %bound,
             path = %cfg.websocket.normalized_path(),
-            reverse_only = state.reverse_only,
+            reverse_only = state.reverse_cfg.only,
             "listening (ws_plain)"
         );
         let st = Arc::clone(&state);
@@ -251,7 +320,7 @@ pub async fn start_server(
         accept_threads.push(spawn_dedicated_accept_thread(
             "accept-ws",
             listener,
-            Arc::clone(&state.handshake_sem),
+            Arc::clone(&state.limits.handshake_sem),
             tokio::runtime::Handle::current(),
             shutdown_rx.clone(),
             move |std_stream, peer, permit, handle| {
@@ -304,8 +373,8 @@ pub async fn start_server(
         tracing::info!(
             addr = %bound,
             ws = state.ws_enabled,
-            reverse = state.reverse_enabled,
-            reverse_only = state.reverse_only,
+            reverse = state.reverse_cfg.enabled,
+            reverse_only = state.reverse_cfg.only,
             "listening (tls)"
         );
         let st = Arc::clone(&state);
@@ -313,7 +382,7 @@ pub async fn start_server(
         accept_threads.push(spawn_dedicated_accept_thread(
             "accept-tls",
             listener,
-            Arc::clone(&state.handshake_sem),
+            Arc::clone(&state.limits.handshake_sem),
             tokio::runtime::Handle::current(),
             shutdown_rx.clone(),
             move |std_stream, peer, permit, handle| {
@@ -340,7 +409,7 @@ pub async fn start_server(
             tracing::info!(
                 addr = %ws_bound,
                 path = %cfg.websocket.normalized_path(),
-                reverse_only = state.reverse_only,
+                reverse_only = state.reverse_cfg.only,
                 "listening (ws_plain, shared PortRegistry)"
             );
             let st = Arc::clone(&state);
@@ -348,7 +417,7 @@ pub async fn start_server(
             accept_threads.push(spawn_dedicated_accept_thread(
                 "accept-ws",
                 ws_listener,
-                Arc::clone(&state.handshake_sem),
+                Arc::clone(&state.limits.handshake_sem),
                 tokio::runtime::Handle::current(),
                 shutdown_rx.clone(),
                 move |std_stream, peer, permit, handle| {
@@ -374,6 +443,8 @@ pub async fn start_server(
         plain_ws_addr,
         cert_resolver,
         registry,
+        policy,
+        dialer,
         shutdown_tx,
         accept_threads,
         bg_tasks,
@@ -384,11 +455,70 @@ pub async fn start_server(
 /// Run the server until `shutdown_rx` triggers.
 pub async fn run_server(
     cfg: AppConfig,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_server_with_reload(cfg, None, shutdown_rx).await
+}
+
+/// Run the server until `shutdown_rx` triggers, hot-reloading policy & ACLs on Unix `SIGHUP`
+/// whenever `config_path` is provided.
+pub async fn run_server_with_reload(
+    cfg: AppConfig,
+    config_path: Option<&Path>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (tx, _rx) = watch::channel(false);
     let server = start_server(cfg, tx).await?;
-    wait_shutdown(&mut shutdown_rx).await;
+
+    #[cfg(unix)]
+    if let Some(path) = config_path {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sighup = match signal(SignalKind::hangup()) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to register SIGHUP handler; hot-reload disabled");
+                None
+            }
+        };
+        loop {
+            tokio::select! {
+                _ = wait_shutdown(&mut shutdown_rx) => break,
+                sig = async {
+                    if let Some(ref mut s) = sighup {
+                        s.recv().await
+                    } else {
+                        std::future::pending::<Option<()>>().await
+                    }
+                } => {
+                    if sig.is_none() {
+                        tracing::warn!("SIGHUP signal stream closed; disabling hot-reload listener");
+                        sighup = None;
+                        continue;
+                    }
+                    tracing::info!(path = %path.display(), "SIGHUP received, reloading configuration");
+                    match AppConfig::from_file(path) {
+                        Ok(new_cfg) => {
+                            if let Err(err) = server.reload_from_config(&new_cfg) {
+                                tracing::warn!(error = %err, "config hot-reload rejected; keeping previous policy");
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to parse config on SIGHUP; keeping previous policy");
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        wait_shutdown(&mut shutdown_rx).await;
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = config_path;
+        wait_shutdown(&mut shutdown_rx).await;
+    }
+
     server.shutdown_and_wait().await;
     Ok(())
 }

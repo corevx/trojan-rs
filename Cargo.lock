@@ -1090,6 +1090,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "trojan-core"
+version = "0.2.0"
+dependencies = [
+ "tokio",
+ "tracing",
+ "transport-tls",
+ "trojan-proto",
+ "ws-lite",
+]
+
+[[package]]
 name = "trojan-proto"
 version = "0.2.0"
 dependencies = [
@@ -1130,6 +1141,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "transport-tls",
+ "trojan-core",
  "trojan-proto",
  "ws-lite",
  "zeroize",

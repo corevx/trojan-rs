@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/trojan-proto",
+    "crates/trojan-core",
     "crates/ws-lite",
     "crates/smux-shaped",
     "crates/transport-tls",
@@ -25,6 +26,7 @@ indexing_slicing = "deny"
 [workspace.dependencies]
 # Internal crates
 trojan-proto = { path = "crates/trojan-proto" }
+trojan-core = { path = "crates/trojan-core" }
 ws-lite = { path = "crates/ws-lite" }
 smux-shaped = { path = "crates/smux-shaped" }
 transport-tls = { path = "crates/transport-tls" }

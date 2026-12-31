@@ -694,3 +694,119 @@ fn ip_quota_unlimited_fast_path_and_override() {
         .unwrap_or_else(|| panic!("first must pass"));
     assert!(tracker.try_acquire(&u, ip2).is_none());
 }
+
+#[test]
+fn port_registry_replace_all_acls_last_wins_and_preserves_ownership() {
+    let reg = PortRegistry::new();
+    let u = hash_password("dup-user");
+    let first_ranges =
+        parse_port_ranges(&["27071".to_owned()]).unwrap_or_else(|e| panic!("{e}"));
+    let last_ranges =
+        parse_port_ranges(&["27072".to_owned()]).unwrap_or_else(|e| panic!("{e}"));
+
+    reg.replace_all_acls(vec![
+        (
+            u.clone(),
+            ReverseUserAcl {
+                bind_host: "127.0.0.1".to_owned(),
+                max_listeners: 1,
+                allow_ports: first_ranges,
+                same_user_preempt: false,
+            },
+        ),
+        (
+            u.clone(),
+            ReverseUserAcl {
+                bind_host: "127.0.0.1".to_owned(),
+                max_listeners: 2,
+                allow_ports: last_ranges,
+                same_user_preempt: true,
+            },
+        ),
+    ]);
+
+    let acl = reg
+        .get_user_acl(&u)
+        .unwrap_or_else(|| panic!("ACL must exist"));
+    assert_eq!(acl.max_listeners, 2);
+    assert!(acl.same_user_preempt);
+    assert!(!acl.allows(27071));
+    assert!(acl.allows(27072));
+}
+
+#[test]
+fn port_registry_replace_all_acls_evicts_revoked_and_keeps_valid_sessions() {
+    let reg = PortRegistry::new();
+    let keep_user = hash_password("keep-user");
+    let drop_user = hash_password("drop-user");
+
+    let keep_ranges = parse_port_ranges(&["27101-27102".to_owned()]).unwrap_or_else(|e| panic!("{e}"));
+    let drop_ranges = parse_port_ranges(&["27103".to_owned()]).unwrap_or_else(|e| panic!("{e}"));
+    reg.set_user_acl(
+        keep_user.clone(),
+        ReverseUserAcl {
+            bind_host: "127.0.0.1".to_owned(),
+            max_listeners: 2,
+            allow_ports: keep_ranges,
+            same_user_preempt: false,
+        },
+    );
+    reg.set_user_acl(
+        drop_user.clone(),
+        ReverseUserAcl {
+            bind_host: "127.0.0.1".to_owned(),
+            max_listeners: 1,
+            allow_ports: drop_ranges,
+            same_user_preempt: false,
+        },
+    );
+
+    let (keep_tx, keep_rx) = tokio::sync::watch::channel(false);
+    let (shrink_tx, shrink_rx) = tokio::sync::watch::channel(false);
+    let (drop_tx, drop_rx) = tokio::sync::watch::channel(false);
+
+    let g_keep = reg
+        .try_bind(&keep_user, 1, 27101, None, Some(keep_tx))
+        .guard
+        .unwrap_or_else(|| panic!("keep port bind failed"));
+    let g_shrink = reg
+        .try_bind(&keep_user, 2, 27102, None, Some(shrink_tx))
+        .guard
+        .unwrap_or_else(|| panic!("shrink port bind failed"));
+    let g_drop = reg
+        .try_bind(&drop_user, 3, 27103, None, Some(drop_tx))
+        .guard
+        .unwrap_or_else(|| panic!("drop port bind failed"));
+
+    assert_eq!(reg.active_ports(), 3);
+
+    // Hot-reload: keep_user loses port 27102; drop_user is removed completely.
+    let new_keep_ranges = parse_port_ranges(&["27101".to_owned()]).unwrap_or_else(|e| panic!("{e}"));
+    let evicted = reg.replace_all_acls(vec![(
+        keep_user.clone(),
+        ReverseUserAcl {
+            bind_host: "127.0.0.1".to_owned(),
+            max_listeners: 2,
+            allow_ports: new_keep_ranges,
+            same_user_preempt: false,
+        },
+    )]);
+
+    assert_eq!(evicted, 2);
+    assert!(!*keep_rx.borrow(), "valid session must not be evicted");
+    assert!(*shrink_rx.borrow(), "port removed from ACL must be evicted");
+    assert!(*drop_rx.borrow(), "revoked user must be evicted");
+    assert!(reg.is_port_bound(27101));
+    assert!(!reg.is_port_bound(27102));
+    assert!(!reg.is_port_bound(27103));
+    assert_eq!(reg.user_listener_count(&keep_user), 1);
+    assert_eq!(reg.user_listener_count(&drop_user), 0);
+
+    // Dropping evicted guards must not corrupt active state.
+    drop(g_shrink);
+    drop(g_drop);
+    assert!(reg.is_port_bound(27101));
+    assert_eq!(reg.user_listener_count(&keep_user), 1);
+    drop(g_keep);
+    assert_eq!(reg.active_ports(), 0);
+}

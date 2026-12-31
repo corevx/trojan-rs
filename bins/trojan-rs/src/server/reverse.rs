@@ -35,9 +35,9 @@ pub(crate) async fn handle_reverse_session<S>(
 
     let smux_cfg = build_smux_config(
         smux_version,
-        state.reverse_idle_timeout,
-        state.reverse_stream_buffer,
-        state.shaping,
+        state.reverse_cfg.idle_timeout,
+        state.reverse_cfg.stream_buffer,
+        state.reverse_cfg.shaping,
     );
 
     // Reverse role inversion: Server acts as smux.Client (odd stream IDs: 1, 3, 5...).
@@ -59,7 +59,7 @@ pub(crate) async fn handle_reverse_session<S>(
     };
 
     let first_frame =
-        match tokio::time::timeout(state.handshake_timeout, read_frame(&mut control)).await {
+        match tokio::time::timeout(state.timeouts.handshake, read_frame(&mut control)).await {
             Ok(Ok(f)) => f,
             Ok(Err(err)) => {
                 tracing::debug!(user = %hash_prefix, error = %err, "reverse failed to read BindReq");
@@ -196,8 +196,8 @@ pub(crate) async fn handle_reverse_session<S>(
         let dead_rx = session_dead_rx.clone();
         let shut_rx = state.shutdown_rx.clone();
         let prx = preempt_rx.clone();
-        let max_conns = state.reverse_max_conns_per_port;
-        let stream_idle = state.reverse_stream_idle;
+        let max_conns = state.reverse_cfg.max_conns_per_port;
+        let stream_idle = state.reverse_cfg.stream_idle;
         let hp = hash_prefix.clone();
         tokio::spawn(async move {
             reverse_accept_loop(
@@ -220,9 +220,9 @@ pub(crate) async fn handle_reverse_session<S>(
     let mut shutdown = state.shutdown_rx.clone();
     let mut dead_rx = session_dead_rx;
     let mut preempt_wait = preempt_rx;
-    let control_read_timeout = if state.reverse_idle_timeout > 0 {
+    let control_read_timeout = if state.reverse_cfg.idle_timeout > 0 {
         Some(Duration::from_secs(
-            state.reverse_idle_timeout.saturating_mul(2),
+            state.reverse_cfg.idle_timeout.saturating_mul(2),
         ))
     } else {
         None

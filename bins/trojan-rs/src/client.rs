@@ -1,23 +1,21 @@
-use std::io;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
 use smux_shaped::{Session as SmuxSession, ShapingConfig as SmuxShapingConfig, Version as SmuxVersion};
 use transport_tls::{ClientTlsOptions, TlsClientConnector};
+use trojan_core::ClientTransportStack;
 use trojan_proto::{
     BindCode, ReverseFrame, UserHash, build_reverse_header, read_frame, safe_hash_prefix,
     write_frame,
 };
-use ws_lite::{ClientConfig as WsClientConfig, connect as ws_connect};
+use ws_lite::ClientConfig as WsClientConfig;
 
 use crate::config::AppConfig;
 use crate::smux_cfg::build_smux_config;
@@ -25,40 +23,6 @@ use crate::util::{format_host_port, relay_split_bidirectional, wait_shutdown};
 
 /// Minimum healthy session uptime before resetting reconnect backoff delay.
 const HEALTHY_UPTIME_FOR_BACKOFF_RESET: Duration = Duration::from_secs(30);
-
-/// Type-erased async stream so TLS / WSS / `ws_plain` share the same reverse client logic.
-trait DynStream: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> DynStream for T {}
-
-struct BoxedStream(Pin<Box<dyn DynStream>>);
-
-impl AsyncRead for BoxedStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        self.0.as_mut().poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for BoxedStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.0.as_mut().poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.0.as_mut().poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.0.as_mut().poll_shutdown(cx)
-    }
-}
 
 /// Run the reverse client mode (one supervised loop per entry in `reverse.forwards`).
 pub async fn run_client(
@@ -205,14 +169,14 @@ pub async fn run_reverse_forward_once(
     };
     let _ = tcp.set_nodelay(true);
 
+    let transport_stack = ClientTransportStack::from_parts(
+        params.tls_connector.clone(),
+        params.ws_cfg.clone(),
+        params.handshake_timeout,
+    );
     let mut underlay = tokio::select! {
         _ = wait_shutdown(&mut shut_startup) => return Ok(()),
-        res = wrap_transport(
-            tcp,
-            params.tls_connector.as_deref(),
-            params.ws_cfg.as_deref(),
-            params.handshake_timeout,
-        ) => {
+        res = transport_stack.wrap(tcp) => {
             match res {
                 Ok(s) => s,
                 Err(e) => {
@@ -536,41 +500,6 @@ async fn run_reverse_forward_loop(params: ReverseForwardParams) {
                 delay = (delay * 2).min(max_delay);
             }
         }
-    }
-}
-
-async fn wrap_transport(
-    tcp: TcpStream,
-    tls: Option<&TlsClientConnector>,
-    ws: Option<&WsClientConfig>,
-    handshake_timeout: Duration,
-) -> Result<BoxedStream, String> {
-    let ws_timeout = if handshake_timeout.is_zero() {
-        Duration::from_secs(15)
-    } else {
-        handshake_timeout
-    };
-    match (tls, ws) {
-        (Some(tls_conn), Some(ws_cfg)) => {
-            let tls_stream = tls_conn.connect(tcp, None).await.map_err(|e| e.to_string())?;
-            let ws_stream = tokio::time::timeout(ws_timeout, ws_connect(tls_stream, ws_cfg))
-                .await
-                .map_err(|_| "wss handshake timeout".to_owned())?
-                .map_err(|e| e.to_string())?;
-            Ok(BoxedStream(Box::pin(ws_stream)))
-        }
-        (Some(tls_conn), None) => {
-            let tls_stream = tls_conn.connect(tcp, None).await.map_err(|e| e.to_string())?;
-            Ok(BoxedStream(Box::pin(tls_stream)))
-        }
-        (None, Some(ws_cfg)) => {
-            let ws_stream = tokio::time::timeout(ws_timeout, ws_connect(tcp, ws_cfg))
-                .await
-                .map_err(|_| "ws_plain handshake timeout".to_owned())?
-                .map_err(|e| e.to_string())?;
-            Ok(BoxedStream(Box::pin(ws_stream)))
-        }
-        (None, None) => Ok(BoxedStream(Box::pin(tcp))),
     }
 }
 

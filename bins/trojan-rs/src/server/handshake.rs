@@ -34,7 +34,7 @@ pub(crate) async fn handle_tls_conn(
     permit: OwnedSemaphorePermit,
     state: Arc<ServerState>,
 ) {
-    let deadline = Instant::now() + state.handshake_timeout;
+    let deadline = Instant::now() + state.timeouts.handshake;
     let mut shut_rx = state.shutdown_rx.clone();
 
     let outer = tokio::select! {
@@ -138,7 +138,7 @@ pub(crate) async fn handle_plain_ws_conn(
     permit: OwnedSemaphorePermit,
     state: Arc<ServerState>,
 ) {
-    let deadline = Instant::now() + state.handshake_timeout;
+    let deadline = Instant::now() + state.timeouts.handshake;
     let mut shut_rx = state.shutdown_rx.clone();
 
     let ws_res = tokio::select! {
@@ -181,6 +181,7 @@ async fn handle_trojan_transport<S>(
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    let policy = state.policy.load();
     let remaining = deadline.saturating_duration_since(Instant::now());
     let sniff_cfg = SniffConfig {
         sniff_window: state.sniff_cfg.sniff_window.min(remaining),
@@ -189,7 +190,7 @@ async fn handle_trojan_transport<S>(
     let mut shut_rx = state.shutdown_rx.clone();
     let outcome = tokio::select! {
         _ = wait_shutdown(&mut shut_rx) => return,
-        res = sniff_and_auth(&mut stream, &state.auth, &sniff_cfg) => {
+        res = sniff_and_auth(&mut stream, &policy.auth, &sniff_cfg) => {
             match res {
                 Ok(o) => o,
                 Err(err) => {
@@ -213,11 +214,12 @@ async fn handle_trojan_transport<S>(
         }
         SniffOutcome::Trojan { request } => {
             let hash_prefix = safe_hash_prefix(request.user_hash.prefix().as_bytes());
-            let Ok(_active_permit) = Arc::clone(&state.active_conn_sem).try_acquire_owned() else {
+            let Ok(_active_permit) = Arc::clone(&state.limits.active_conn_sem).try_acquire_owned()
+            else {
                 tracing::warn!(peer = %peer, user = %hash_prefix, "max active connections reached");
                 return;
             };
-            let _quota = state.ip_quota.try_acquire(&request.user_hash, peer.ip());
+            let _quota = policy.ip_quota.try_acquire(&request.user_hash, peer.ip());
             if _quota.is_none() {
                 tracing::warn!(peer = %peer, user = %hash_prefix, "IP quota exceeded");
                 return;
@@ -232,13 +234,13 @@ async fn handle_trojan_transport<S>(
             match request.command {
                 Command::Connect => {
                     if request.is_mux_conn() {
-                        if state.reverse_only {
+                        if state.reverse_cfg.only {
                             tracing::warn!(peer = %peer, user = %hash_prefix, "mux rejected in cascade reverse-only mode");
                             return;
                         }
                         handle_mux_session(stream, peer, request, state).await;
                     } else {
-                        if state.reverse_only {
+                        if state.reverse_cfg.only {
                             tracing::warn!(peer = %peer, user = %hash_prefix, "connect rejected in cascade reverse-only mode");
                             return;
                         }
@@ -246,28 +248,28 @@ async fn handle_trojan_transport<S>(
                     }
                 }
                 Command::Mux => {
-                    if state.reverse_only {
+                    if state.reverse_cfg.only {
                         tracing::warn!(peer = %peer, user = %hash_prefix, "mux rejected in cascade reverse-only mode");
                         return;
                     }
                     handle_mux_session(stream, peer, request, state).await;
                 }
                 Command::UdpAssociate => {
-                    if state.reverse_only {
+                    if state.reverse_cfg.only {
                         tracing::warn!(peer = %peer, user = %hash_prefix, "udp rejected in cascade reverse-only mode");
                         return;
                     }
                     handle_udp_associate(stream, peer, request, state).await;
                 }
                 Command::Reverse => {
-                    if state.reverse_enabled {
+                    if state.reverse_cfg.enabled {
                         handle_reverse_session(stream, peer, request, SmuxVersion::V1, state).await;
                     } else {
                         tracing::warn!(peer = %peer, user = %hash_prefix, "reverse disabled; rejecting");
                     }
                 }
                 Command::ReverseV2 => {
-                    if state.reverse_enabled {
+                    if state.reverse_cfg.enabled {
                         handle_reverse_session(stream, peer, request, SmuxVersion::V2, state).await;
                     } else {
                         tracing::warn!(peer = %peer, user = %hash_prefix, "reverse disabled; rejecting v2");
@@ -282,12 +284,13 @@ pub(crate) async fn handle_fallback<S>(mut client: S, peer: SocketAddr, state: &
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Ok(_fb_permit) = Arc::clone(&state.fallback_sem).try_acquire_owned() else {
+    let Ok(_fb_permit) = Arc::clone(&state.limits.fallback_sem).try_acquire_owned() else {
         tracing::warn!(peer = %peer, "fallback concurrency limit reached; dropping connection");
         return;
     };
+    let policy = state.policy.load();
     let mut shut_rx = state.shutdown_rx.clone();
-    if let Some(ref target) = state.fallback_target {
+    if let Some(ref target) = policy.fallback_target {
         let connect_res = tokio::select! {
             _ = wait_shutdown(&mut shut_rx) => return,
             r = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target)) => r,
@@ -309,9 +312,9 @@ where
             }
         }
     }
-    if !state.plain_http_response.is_empty() {
+    if !policy.plain_http_response.is_empty() {
         let _ = tokio::time::timeout(PLAIN_HTTP_WRITE_TIMEOUT, async {
-            let _ = client.write_all(&state.plain_http_response).await;
+            let _ = client.write_all(&policy.plain_http_response).await;
             let _ = client.flush().await;
             let _ = client.shutdown().await;
         })

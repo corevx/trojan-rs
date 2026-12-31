@@ -78,8 +78,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     });
 
     let res = match cfg.run_type {
-        RunType::Server => crate::server::run_server(cfg, shutdown_rx).await,
-        RunType::Cascade => crate::cascade::run_cascade(cfg, shutdown_rx).await,
+        RunType::Server => {
+            crate::server::run_server_with_reload(cfg, Some(&args.config), shutdown_rx).await
+        }
+        RunType::Cascade => {
+            crate::cascade::run_cascade_with_reload(cfg, Some(&args.config), shutdown_rx).await
+        }
         RunType::Client => crate::client::run_client(cfg, shutdown_rx).await,
     };
 

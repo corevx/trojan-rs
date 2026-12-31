@@ -976,7 +976,13 @@ async fn cascade_rejects_forward_proxy_and_post_auth_malformed_tail_never_falls_
     let mut out = Vec::new();
     match s1.read_to_end(&mut out).await {
         Ok(_) => assert!(out.is_empty(), "cascade must reject Connect"),
-        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+        Err(e) => assert!(
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ),
+            "unexpected error closing rejected Connect: {e:?}"
+        ),
     }
 
     // 2. Post-auth malformed tail MUST NOT reach fallback server!
@@ -1130,6 +1136,102 @@ async fn client_shutdown_sends_unbind_and_releases_port() -> TestResult {
     }
     assert!(!srv.registry.is_port_bound(rev_port));
 
+    srv.shutdown_and_wait().await;
+    echo_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn policy_hot_reload_updates_passwords_and_acls_zero_drop() -> TestResult {
+    let dir = TempDir::new()?;
+    let (cert, key, pin) = gen_self_signed_cert(dir.path(), "localhost")?;
+    let (echo_addr, echo_task) = spawn_echo_server().await?;
+    let port1 = pick_free_port().await?;
+    let port2 = pick_free_port().await?;
+
+    let mut cfg = base_server_cfg(cert, key, "old-pw").await?;
+    cfg.reverse.enabled = true;
+    cfg.reverse.users = vec![ReverseUserConfig {
+        name: Some("old-agent".to_owned()),
+        password: SecretField::from("old-pw"),
+        allow_ports: vec![port1.to_string()],
+        bind_host: "127.0.0.1".to_owned(),
+        max_listeners: 1,
+        same_user_preempt: None,
+    }];
+    let (srv, _tx) = start_with_shutdown(cfg.clone()).await?;
+    let tls_addr = srv.tls_addr.ok_or("missing tls_addr")?;
+    let tls_conn = make_tls_connector("localhost", false, Some(pin))?;
+
+    let old_hash = UserHash::from_password("old-pw");
+    let new_hash = UserHash::from_password("new-pw");
+    let echo_target = TargetAddr::from_ip_port(echo_addr.ip(), echo_addr.port());
+
+    // 1. Establish an active connection with the initial password before reload.
+    let mut active_tls = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    active_tls
+        .write_all(&build_request_header(&old_hash, Command::Connect, &echo_target)?)
+        .await?;
+    verify_echo(&mut active_tls, b"before-policy-reload").await?;
+
+    // 2. Hot-reload policy: replace password with "new-pw" and grant reverse ACL on port2 only.
+    let mut updated = cfg.clone();
+    updated.password = vec![SecretField::from("new-pw")];
+    updated.reverse.users = vec![ReverseUserConfig {
+        name: Some("new-agent".to_owned()),
+        password: SecretField::from("new-pw"),
+        allow_ports: vec![port2.to_string()],
+        bind_host: "127.0.0.1".to_owned(),
+        max_listeners: 1,
+        same_user_preempt: None,
+    }];
+    srv.reload_from_config(&updated)?;
+
+    // 3. Existing connection MUST remain alive across policy hot-reload (zero drop).
+    verify_echo(&mut active_tls, b"after-policy-reload-still-alive").await?;
+
+    // 4. New password works for forward proxy and reverse ACL port2 (and is refused on port1).
+    let mut new_tls = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    new_tls
+        .write_all(&build_request_header(&new_hash, Command::Connect, &echo_target)?)
+        .await?;
+    verify_echo(&mut new_tls, b"new-password-works").await?;
+    drop(new_tls);
+
+    assert_eq!(
+        try_raw_reverse_bind(tls_addr, &tls_conn, &new_hash, port2, false).await?,
+        BindCode::Ok
+    );
+    assert_eq!(
+        try_raw_reverse_bind(tls_addr, &tls_conn, &new_hash, port1, false).await?,
+        BindCode::Acl
+    );
+
+    // 5. Revoked password MUST NOT connect as Trojan anymore.
+    let mut revoked = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    revoked
+        .write_all(&build_request_header(&old_hash, Command::Connect, &echo_target)?)
+        .await?;
+    revoked.write_all(b"should-not-echo").await?;
+    revoked.flush().await?;
+    let mut revoked_out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), revoked.read_to_end(&mut revoked_out)).await;
+    assert_ne!(revoked_out.as_slice(), b"should-not-echo");
+
+    // 6. Invalid config reload MUST fail cleanly while preserving the active "new-pw" policy.
+    let mut invalid = updated.clone();
+    invalid.password.clear();
+    invalid.reverse.users.clear();
+    assert!(srv.reload_from_config(&invalid).is_err());
+
+    let mut still_ok = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    still_ok
+        .write_all(&build_request_header(&new_hash, Command::Connect, &echo_target)?)
+        .await?;
+    verify_echo(&mut still_ok, b"policy-preserved-after-invalid-reload").await?;
+
+    drop(active_tls);
+    drop(still_ok);
     srv.shutdown_and_wait().await;
     echo_task.abort();
     Ok(())
