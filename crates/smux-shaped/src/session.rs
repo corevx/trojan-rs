@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 use rand::{Rng, SeedableRng};
@@ -65,11 +65,20 @@ impl Drop for ClearFlagOnDrop<'_> {
     }
 }
 
+/// Upper bound for dynamic smux v2 per-stream receive window autotuning (4 MiB).
+const MAX_AUTOTUNE_WINDOW: usize = 4 * 1024 * 1024;
+/// Minimum configured `max_stream_buffer` required to enable v2 window autotuning.
+const AUTOTUNE_MIN_BASE: usize = 64 * 1024;
+/// If consecutive `cmdUPD` triggers arrive within this window, the stream is hot.
+const AUTOTUNE_INTERVAL: Duration = Duration::from_millis(25);
+
 struct StreamRxState {
     bufs: VecDeque<Bytes>,
     buffered_bytes: usize,
     total_received: u64,
     max_advertised_end: u64,
+    current_window: usize,
+    last_upd_at: Option<Instant>,
     remote_fin: bool,
     local_dropped: bool,
     read_waker: Option<Waker>,
@@ -85,6 +94,8 @@ impl StreamRxState {
             buffered_bytes: 0,
             total_received: 0,
             max_advertised_end: INITIAL_PEER_WINDOW as u64,
+            current_window: 0,
+            last_upd_at: None,
             remote_fin: false,
             local_dropped: false,
             read_waker: None,
@@ -1004,15 +1015,38 @@ impl AsyncRead for StreamReadHalf {
             if consumed > 0 {
                 rx.drain_notify.notify_waiters();
                 if self.inner.config.version == Version::V2 {
+                    let base = self.inner.config.max_stream_buffer;
+                    if rx.current_window == 0 {
+                        rx.current_window = base;
+                    }
                     let first_read = rx.num_read == 0;
                     let c_u32 = u32::try_from(consumed).unwrap_or(u32::MAX);
                     rx.num_read = rx.num_read.wrapping_add(c_u32);
                     rx.incr = rx.incr.saturating_add(c_u32);
-                    let threshold = u32::try_from((self.inner.config.max_stream_buffer / 2).max(1))
-                        .unwrap_or(1);
+                    // Send cmdUPD at 1/4 window drained so the sender receives credit
+                    // while data is still in flight (avoids stop-and-wait bubbles).
+                    let threshold = u32::try_from((rx.current_window / 4).max(1)).unwrap_or(1);
                     if rx.incr >= threshold || first_read {
+                        let now = Instant::now();
+                        let hot_by_rate = rx
+                            .last_upd_at
+                            .is_some_and(|prev| now.saturating_duration_since(prev) <= AUTOTUNE_INTERVAL);
+                        let hot_by_backlog = rx.buffered_bytes >= rx.current_window / 4;
+                        if !first_read && (hot_by_rate || hot_by_backlog) && base >= AUTOTUNE_MIN_BASE
+                        {
+                            let sess_cap = self.inner.config.max_receive_buffer;
+                            let autotune_cap =
+                                base.max((sess_cap / 2).min(MAX_AUTOTUNE_WINDOW));
+                            let sess_used =
+                                self.inner.session_buffered.load(Ordering::Acquire) as usize;
+                            if rx.current_window < autotune_cap && sess_used < sess_cap / 2 {
+                                rx.current_window =
+                                    rx.current_window.saturating_mul(2).min(autotune_cap);
+                            }
+                        }
+                        rx.last_upd_at = Some(now);
                         rx.incr = 0;
-                        let window = u32::try_from(self.inner.config.max_stream_buffer)
+                        let window = u32::try_from(rx.current_window)
                             .unwrap_or(INITIAL_PEER_WINDOW as u32);
                         let end = u64::from(rx.num_read).saturating_add(u64::from(window));
                         rx.max_advertised_end = rx.max_advertised_end.max(end);
@@ -2355,5 +2389,59 @@ mod tests {
         let _ = task.await;
         let _ = server_io.shutdown().await;
         session.close().await;
+    }
+
+    #[tokio::test]
+    async fn v2_dynamic_window_autotunes_hot_stream() {
+        let (a, b) = tokio::io::duplex(4 * 1024 * 1024);
+        let cfg = Config {
+            version: Version::V2,
+            keepalive_disabled: true,
+            max_stream_buffer: 64 * 1024,
+            max_receive_buffer: 4 * 1024 * 1024,
+            ..Config::default()
+        };
+        let Ok(client) = Session::new(a, Role::Client, cfg.clone()) else {
+            panic!("client session");
+        };
+        let Ok(server) = Session::new(b, Role::Server, cfg) else {
+            panic!("server session");
+        };
+
+        let server_task = tokio::spawn(async move {
+            let Ok(mut s) = server.accept_stream().await else {
+                panic!("accept_stream");
+            };
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total = 0usize;
+            while total < 4 * 1024 * 1024 {
+                match s.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) => panic!("read failed: {e}"),
+                }
+            }
+            let current_window = s.read.entry.rx.lock().map(|rx| rx.current_window).unwrap_or(0);
+            (total, current_window)
+        });
+
+        let Ok(mut c) = client.open_stream().await else {
+            panic!("open_stream");
+        };
+        let payload = vec![0x7Eu8; 32 * 1024];
+        for _ in 0..128 {
+            assert!(c.write_all(&payload).await.is_ok());
+        }
+        let _ = c.shutdown().await;
+
+        let (total, current_window) = server_task.await.unwrap_or((0, 0));
+        assert_eq!(total, 4 * 1024 * 1024);
+        assert!(
+            current_window > 64 * 1024,
+            "expected hot v2 stream window to grow above 64 KiB, got {current_window}"
+        );
+        assert!(current_window <= 2 * 1024 * 1024);
+
+        client.close().await;
     }
 }
