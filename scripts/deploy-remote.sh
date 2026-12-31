@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+# Atomic Docker image deploy & auto-rollback for remote trojan-rs nodes (e.g. bwg, fiber).
+# Always uploads both the image tarball (+ SHA-256) and a self-contained remote cutover
+# script to the target host, then executes the cutover remotely so rollback still runs
+# even if the SSH session drops mid-restart.
+set -euo pipefail
+
+CONTAINER_NAME="${CONTAINER_NAME:-trojan-rs}"
+HEALTH_PORT="${HEALTH_PORT:-9000}"
+SOAK_SEC="${SOAK_SEC:-20}"
+IMAGE_TAG="${IMAGE_TAG:-}"
+IMAGE_TAR="${IMAGE_TAR:-}"
+HOSTS=()
+DRY_RUN=0
+BUILD_AMD64=0
+CARGO_FEATURES="${CARGO_FEATURES:-}"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  scripts/deploy-remote.sh --image-tag <tag> (--image-tar <path> | --build-amd64) [options] <host> [host...]
+
+Options:
+  --image-tag <tag>       Target Docker image tag (e.g. trojan-rs:v3-84a39cb)
+  --image-tar <path>      Pre-built linux/amd64 image tarball (.tar or .tar.gz)
+  --build-amd64           Build linux/amd64 image locally via docker buildx & export tarball
+  --features <flags>      Extra CARGO_FEATURES when using --build-amd64 (e.g. "--features plugins")
+  --container <name>      Container name on remote hosts (default: trojan-rs)
+  --port <port>           Local TCP healthcheck port (default: 9000)
+  --soak-sec <sec>        Healthcheck soak window in seconds (default: 20)
+  --dry-run               Inspect remote hosts and print plan without changing containers
+  -h, --help              Show this help message
+
+Example:
+  scripts/deploy-remote.sh --image-tag trojan-rs:v3-84a39cb --build-amd64 bwg fiber
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --image-tag) IMAGE_TAG="$2"; shift 2 ;;
+        --image-tar) IMAGE_TAR="$2"; shift 2 ;;
+        --build-amd64) BUILD_AMD64=1; shift ;;
+        --features) CARGO_FEATURES="$2"; shift 2 ;;
+        --container) CONTAINER_NAME="$2"; shift 2 ;;
+        --port) HEALTH_PORT="$2"; shift 2 ;;
+        --soak-sec) SOAK_SEC="$2"; shift 2 ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        -*) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
+        *) HOSTS+=("$1"); shift ;;
+    esac
+done
+
+if [ "${#HOSTS[@]}" -eq 0 ]; then
+    echo "ERROR: at least one SSH host is required" >&2
+    usage >&2
+    exit 2
+fi
+
+if [ -z "$IMAGE_TAG" ] && [ "$DRY_RUN" -eq 0 ]; then
+    echo "ERROR: --image-tag is required" >&2
+    exit 2
+fi
+
+if [ "$DRY_RUN" -eq 0 ] && [ "$BUILD_AMD64" -eq 0 ] && [ -z "$IMAGE_TAR" ]; then
+    echo "ERROR: specify either --image-tar <path> or --build-amd64" >&2
+    exit 2
+fi
+
+TMP_LOCAL="$(mktemp -d /tmp/trojan-deploy-local.XXXXXX)"
+cleanup_local() {
+    rm -rf "$TMP_LOCAL"
+}
+trap cleanup_local EXIT
+
+if [ "$DRY_RUN" -eq 0 ] && [ "$BUILD_AMD64" -eq 1 ]; then
+    IMAGE_TAR="$TMP_LOCAL/image.tar.gz"
+    echo "[local] Building linux/amd64 image: $IMAGE_TAG (CARGO_FEATURES='$CARGO_FEATURES')..."
+    docker buildx build --platform linux/amd64 \
+        --build-arg "CARGO_FEATURES=${CARGO_FEATURES}" \
+        -t "$IMAGE_TAG" --load .
+    echo "[local] Exporting $IMAGE_TAG -> $IMAGE_TAR..."
+    docker save "$IMAGE_TAG" | gzip -1 > "$IMAGE_TAR"
+fi
+
+SHA256_VAL=""
+if [ "$DRY_RUN" -eq 0 ]; then
+    if [ ! -f "$IMAGE_TAR" ]; then
+        echo "ERROR: image tarball not found: $IMAGE_TAR" >&2
+        exit 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        SHA256_VAL="$(sha256sum "$IMAGE_TAR" | awk '{print $1}')"
+    else
+        SHA256_VAL="$(shasum -a 256 "$IMAGE_TAR" | awk '{print $1}')"
+    fi
+    echo "[local] Tarball SHA-256: $SHA256_VAL"
+fi
+
+# Generate self-contained remote cutover + auto-rollback script.
+REMOTE_SCRIPT="$TMP_LOCAL/remote-cutover.sh"
+cat > "$REMOTE_SCRIPT" <<'REMOTE_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+STAGE_DIR="$1"
+IMAGE_TAG="$2"
+EXPECTED_SHA="$3"
+CONTAINER_NAME="$4"
+HEALTH_PORT="$5"
+SOAK_SEC="$6"
+TAR_NAME="$7"
+
+if docker info >/dev/null 2>&1; then
+    DOCKER=(docker)
+elif sudo -n docker info >/dev/null 2>&1; then
+    DOCKER=(sudo -n docker)
+else
+    echo "ERROR: cannot access docker daemon on $(hostname)" >&2
+    exit 1
+fi
+
+TS="$(date +%Y%m%d%H%M%S)"
+PREV_CONTAINER="${CONTAINER_NAME}-prev-${TS}"
+ROLLBACK_TAG="trojan-rs:rollback-${TS}"
+TAR_PATH="${STAGE_DIR}/${TAR_NAME}"
+LOG_FILE="${STAGE_DIR}/cutover.log"
+CUTOVER_STARTED=0
+ROLLBACK_DONE=0
+
+log() {
+    printf '[%s] [%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(hostname)" "$*" | tee -a "$LOG_FILE"
+}
+
+check_health() {
+    local running restarts
+    running="$("${DOCKER[@]}" inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || echo false)"
+    restarts="$("${DOCKER[@]}" inspect -f '{{.RestartCount}}' "$CONTAINER_NAME" 2>/dev/null || echo 999)"
+    if [ "$running" != "true" ] || [ "$restarts" != "0" ]; then
+        log "healthcheck failed: running=$running restarts=$restarts"
+        return 1
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$HEALTH_PORT" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+s.close()
+PY
+    elif command -v nc >/dev/null 2>&1; then
+        nc -z -w 2 127.0.0.1 "$HEALTH_PORT" >/dev/null 2>&1
+    else
+        ss -tln 2>/dev/null | grep -qE "[:.]${HEALTH_PORT}\b"
+    fi
+}
+
+rollback() {
+    if [ "$CUTOVER_STARTED" -ne 1 ] || [ "$ROLLBACK_DONE" -eq 1 ]; then
+        return 0
+    fi
+    ROLLBACK_DONE=1
+    log "ROLLBACK TRIGGERED: capturing failed container logs..."
+    "${DOCKER[@]}" logs --tail 40 "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1 || true
+    "${DOCKER[@]}" rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    if "${DOCKER[@]}" inspect "$PREV_CONTAINER" >/dev/null 2>&1; then
+        "${DOCKER[@]}" rename "$PREV_CONTAINER" "$CONTAINER_NAME"
+        "${DOCKER[@]}" start "$CONTAINER_NAME" >/dev/null
+        sleep 2
+        if check_health; then
+            log "ROLLBACK SUCCEEDED: restored previous container ($PREV_CONTAINER)"
+        else
+            log "ROLLBACK WARNING: previous container started but healthcheck failed!"
+        fi
+    else
+        log "ROLLBACK ERROR: backup container $PREV_CONTAINER not found!"
+    fi
+}
+
+on_exit() {
+    local rc=$?
+    if [ "$rc" -ne 0 ]; then
+        rollback
+    fi
+    rm -rf "$STAGE_DIR"
+    exit "$rc"
+}
+trap on_exit EXIT INT TERM
+
+log "Verifying uploaded image checksum..."
+ACTUAL_SHA="$(sha256sum "$TAR_PATH" | awk '{print $1}')"
+if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+    log "ERROR: checksum mismatch expected=$EXPECTED_SHA actual=$ACTUAL_SHA"
+    exit 1
+fi
+
+if ! "${DOCKER[@]}" inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+    log "ERROR: existing container $CONTAINER_NAME not found"
+    exit 1
+fi
+
+PREV_IMAGE="$("${DOCKER[@]}" inspect -f '{{.Config.Image}}' "$CONTAINER_NAME")"
+log "Current container image: $PREV_IMAGE"
+"${DOCKER[@]}" tag "$PREV_IMAGE" "$ROLLBACK_TAG"
+log "Tagged rollback image: $ROLLBACK_TAG"
+
+# Capture container runtime spec (network, restart, mounts, cmd) as JSON via python3
+# or bash without leaking config file contents.
+RUN_ARGS_FILE="${STAGE_DIR}/run_args.txt"
+"${DOCKER[@]}" inspect "$CONTAINER_NAME" | python3 - "$RUN_ARGS_FILE" <<'PY'
+import json, sys
+out_path = sys.argv[1]
+data = json.load(sys.stdin)[0]
+hc = data.get("HostConfig") or {}
+cfg = data.get("Config") or {}
+args = []
+net_mode = hc.get("NetworkMode") or ""
+if net_mode:
+    args += ["--network", net_mode]
+restart = (hc.get("RestartPolicy") or {}).get("Name") or ""
+if restart and restart != "no":
+    args += ["--restart", restart]
+for m in data.get("Mounts") or []:
+    if m.get("Type") == "bind":
+        src = m["Source"]
+        dst = m["Destination"]
+        mode = "rw" if m.get("RW", True) else "ro"
+        args += ["-v", f"{src}:{dst}:{mode}"]
+# For non-host networking, preserve published ports.
+if net_mode != "host":
+    pb = hc.get("PortBindings") or {}
+    for cport, binds in pb.items():
+        if not binds:
+            continue
+        for b in binds:
+            hip = b.get("HostIp") or ""
+            hp = b.get("HostPort") or ""
+            if hip:
+                args += ["-p", f"{hip}:{hp}:{cport}"]
+            elif hp:
+                args += ["-p", f"{hp}:{cport}"]
+for k in cfg.get("Cmd") or []:
+    args.append(f"CMD::{k}")
+with open(out_path, "w") as f:
+    for a in args:
+        f.write(a + "\n")
+PY
+
+DOCKER_RUN_FLAGS=()
+DOCKER_CMD_ARGS=()
+while IFS= read -r line; do
+    case "$line" in
+        CMD::*) DOCKER_CMD_ARGS+=("${line#CMD::}") ;;
+        *) DOCKER_RUN_FLAGS+=("$line") ;;
+    esac
+done < "$RUN_ARGS_FILE"
+
+log "Loading new image: $IMAGE_TAG..."
+case "$TAR_PATH" in
+    *.gz) gzip -dc "$TAR_PATH" | "${DOCKER[@]}" load >/dev/null ;;
+    *) "${DOCKER[@]}" load -i "$TAR_PATH" >/dev/null ;;
+esac
+
+if ! "${DOCKER[@]}" image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
+    log "ERROR: loaded image tag not found: $IMAGE_TAG"
+    exit 1
+fi
+
+log "Starting atomic cutover: $CONTAINER_NAME -> $PREV_CONTAINER"
+CUTOVER_STARTED=1
+"${DOCKER[@]}" stop -t 10 "$CONTAINER_NAME" >/dev/null
+"${DOCKER[@]}" rename "$CONTAINER_NAME" "$PREV_CONTAINER"
+
+"${DOCKER[@]}" run -d --name "$CONTAINER_NAME" \
+    "${DOCKER_RUN_FLAGS[@]}" \
+    "$IMAGE_TAG" \
+    "${DOCKER_CMD_ARGS[@]}" >/dev/null
+
+log "Running healthcheck soak window (${SOAK_SEC}s on port $HEALTH_PORT)..."
+deadline=$(( $(date +%s) + SOAK_SEC ))
+sleep 2
+while true; do
+    check_health
+    now=$(date +%s)
+    if [ "$now" -ge "$deadline" ]; then
+        break
+    fi
+    sleep 2
+done
+
+log "Healthcheck passed for full ${SOAK_SEC}s soak window; removing backup container $PREV_CONTAINER"
+"${DOCKER[@]}" rm -f "$PREV_CONTAINER" >/dev/null 2>&1 || true
+log "DEPLOY_OK image=$IMAGE_TAG rollback_tag=$ROLLBACK_TAG"
+REMOTE_EOF
+chmod +x "$REMOTE_SCRIPT"
+
+for host in "${HOSTS[@]}"; do
+    echo "============================================================"
+    echo "Target host: $host"
+    echo "============================================================"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" bash -s -- "$CONTAINER_NAME" "$HEALTH_PORT" "$IMAGE_TAG" <<'DRY_EOF'
+CONTAINER_NAME="$1"
+HEALTH_PORT="$2"
+IMAGE_TAG="$3"
+if docker info >/dev/null 2>&1; then
+    DOCKER=(docker)
+elif sudo -n docker info >/dev/null 2>&1; then
+    DOCKER=(sudo -n docker)
+else
+    echo "DRY_RUN ERROR: cannot access docker daemon on $(hostname)" >&2
+    exit 1
+fi
+echo "host=$(hostname) arch=$(uname -m) docker=${DOCKER[*]}"
+"${DOCKER[@]}" inspect "$CONTAINER_NAME" --format "current_image={{.Config.Image}} net={{.HostConfig.NetworkMode}} restart={{.HostConfig.RestartPolicy.Name}} cmd={{.Config.Cmd}}"
+echo "plan: upload image tarball + remote-cutover.sh -> verify SHA-256 -> stop/rename old -> start ${IMAGE_TAG:-<tag>} -> soak port $HEALTH_PORT -> auto-rollback on any error"
+DRY_EOF
+        continue
+    fi
+
+    TAR_NAME="$(basename "$IMAGE_TAR")"
+    REMOTE_STAGE="/tmp/trojan-rs-deploy-$(date +%Y%m%d%H%M%S)-$$"
+    echo "[$host] Creating staging dir $REMOTE_STAGE..."
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "mkdir -p '$REMOTE_STAGE' && chmod 700 '$REMOTE_STAGE'"
+    echo "[$host] Uploading $TAR_NAME and remote-cutover.sh..."
+    scp -q -o BatchMode=yes "$IMAGE_TAR" "$REMOTE_SCRIPT" "${host}:${REMOTE_STAGE}/"
+    echo "[$host] Executing remote cutover with automatic rollback..."
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 "$host" \
+        "chmod +x '${REMOTE_STAGE}/remote-cutover.sh' && '${REMOTE_STAGE}/remote-cutover.sh' '${REMOTE_STAGE}' '${IMAGE_TAG}' '${SHA256_VAL}' '${CONTAINER_NAME}' '${HEALTH_PORT}' '${SOAK_SEC}' '${TAR_NAME}'"
+done
+
+echo "ALL TARGETS COMPLETED."
