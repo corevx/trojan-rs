@@ -185,6 +185,7 @@ on_exit() {
     rm -rf "$STAGE_DIR"
     exit "$rc"
 }
+trap '' HUP
 trap on_exit EXIT INT TERM
 
 log "Verifying uploaded image checksum..."
@@ -207,16 +208,22 @@ log "Tagged rollback image: $ROLLBACK_TAG"
 # Capture container runtime spec (network, restart, mounts, cmd) as JSON via python3
 # or bash without leaking config file contents.
 RUN_ARGS_FILE="${STAGE_DIR}/run_args.txt"
-"${DOCKER[@]}" inspect "$CONTAINER_NAME" | python3 - "$RUN_ARGS_FILE" <<'PY'
+INSPECT_JSON="${STAGE_DIR}/inspect.json"
+"${DOCKER[@]}" inspect "$CONTAINER_NAME" > "$INSPECT_JSON"
+python3 - "$RUN_ARGS_FILE" "$INSPECT_JSON" <<'PY'
 import json, sys
-out_path = sys.argv[1]
-data = json.load(sys.stdin)[0]
+out_path, in_path = sys.argv[1], sys.argv[2]
+with open(in_path, "r") as f:
+    data = json.load(f)[0]
 hc = data.get("HostConfig") or {}
 cfg = data.get("Config") or {}
 args = []
 net_mode = hc.get("NetworkMode") or ""
 if net_mode:
     args += ["--network", net_mode]
+# Preserve the effective runtime user from the previous container (empty means root in Docker).
+prev_user = (cfg.get("User") or "").strip()
+args += ["--user", prev_user if prev_user else "0:0"]
 restart = (hc.get("RestartPolicy") or {}).get("Name") or ""
 if restart and restart != "no":
     args += ["--restart", restart]
@@ -324,9 +331,23 @@ DRY_EOF
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "mkdir -p '$REMOTE_STAGE' && chmod 700 '$REMOTE_STAGE'"
     echo "[$host] Uploading $TAR_NAME and remote-cutover.sh..."
     scp -q -o BatchMode=yes "$IMAGE_TAR" "$REMOTE_SCRIPT" "${host}:${REMOTE_STAGE}/"
-    echo "[$host] Executing remote cutover with automatic rollback..."
+    echo "[$host] Executing remote cutover with automatic rollback (SIGHUP-safe)..."
     ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 "$host" \
-        "chmod +x '${REMOTE_STAGE}/remote-cutover.sh' && '${REMOTE_STAGE}/remote-cutover.sh' '${REMOTE_STAGE}' '${IMAGE_TAG}' '${SHA256_VAL}' '${CONTAINER_NAME}' '${HEALTH_PORT}' '${SOAK_SEC}' '${TAR_NAME}'"
+        "chmod +x '${REMOTE_STAGE}/remote-cutover.sh' && (nohup setsid '${REMOTE_STAGE}/remote-cutover.sh' '${REMOTE_STAGE}' '${IMAGE_TAG}' '${SHA256_VAL}' '${CONTAINER_NAME}' '${HEALTH_PORT}' '${SOAK_SEC}' '${TAR_NAME}' </dev/null >'${REMOTE_STAGE}/stdout.log' 2>&1 & echo \$! > '${REMOTE_STAGE}/pid') && while kill -0 \$(cat '${REMOTE_STAGE}/pid') 2>/dev/null; do sleep 1; done && cat '${REMOTE_STAGE}/stdout.log' 2>/dev/null || true" || true
+    # Wait up to 45s in case SSH dropped mid-restart while remote script finished cutover/rollback.
+    echo "[$host] Verifying final remote container state..."
+    sleep 3
+    FINAL_STATE="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "if docker info >/dev/null 2>&1; then D=docker; else D='sudo -n docker'; fi; \$D inspect -f '{{.Config.Image}} {{.State.Running}} {{.RestartCount}}' '$CONTAINER_NAME'" 2>/dev/null || echo "UNKNOWN")"
+    echo "[$host] Final state: $FINAL_STATE"
+    case "$FINAL_STATE" in
+        "${IMAGE_TAG} true 0")
+            echo "[$host] SUCCESS: $CONTAINER_NAME is running $IMAGE_TAG cleanly!"
+            ;;
+        *)
+            echo "[$host] FAILED: expected '${IMAGE_TAG} true 0', got '$FINAL_STATE'" >&2
+            exit 1
+            ;;
+    esac
 done
 
 echo "ALL TARGETS COMPLETED."
