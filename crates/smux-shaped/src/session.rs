@@ -1069,8 +1069,12 @@ impl AsyncRead for StreamReadHalf {
                         }
                         rx.last_upd_at = Some(now);
                         rx.incr = 0;
+                        // Keep the advertised right edge monotonic when shrinking `current_window`.
+                        let min_window = rx.max_advertised_end.saturating_sub(rx.total_read);
+                        let min_window_u32 = u32::try_from(min_window).unwrap_or(u32::MAX);
                         let window = u32::try_from(rx.current_window)
-                            .unwrap_or(INITIAL_PEER_WINDOW as u32);
+                            .unwrap_or(INITIAL_PEER_WINDOW as u32)
+                            .max(min_window_u32);
                         let end = rx.total_read.saturating_add(u64::from(window));
                         rx.max_advertised_end = rx.max_advertised_end.max(end);
                         send_upd = Some((rx.num_read, window));
@@ -2561,5 +2565,77 @@ mod tests {
             "max_advertised_end {max_advertised_end} must advance past 4 GiB"
         );
         assert!(!inner.is_closed());
+    }
+
+    #[tokio::test]
+    async fn v2_window_shrink_preserves_monotonic_right_edge() {
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let base = 64 * 1024usize;
+        let inner = Arc::new(SessionInner {
+            role: Role::Client,
+            config: Config {
+                version: Version::V2,
+                max_stream_buffer: base,
+                max_receive_buffer: base * 4,
+                keepalive_disabled: true,
+                ..Config::default()
+            },
+            next_sid: AtomicU32::new(1),
+            go_away: AtomicBool::new(false),
+            session_active: AtomicBool::new(false),
+            session_buffered: AtomicU32::new(0),
+            rx_stream_stalled: AtomicBool::new(false),
+            v1_stream_stall_timeout: DEFAULT_V1_STREAM_STALL_TIMEOUT,
+            bucket_notify: Arc::new(Notify::new()),
+            streams: Mutex::new(SessionStreams::new()),
+            send_queue: Mutex::new(SendQueueState::new()),
+            data_frame_count: AtomicUsize::new(0),
+            ctrl_space_notify: Notify::new(),
+            closed: AtomicBool::new(false),
+            error: Mutex::new(None),
+            shutdown_tx,
+        });
+
+        let entry = Arc::new(StreamEntry::new(2));
+        let initial_read = 16 * 1024u64;
+        let initial_window = base * 2;
+        let initial_end = initial_read + initial_window as u64;
+        {
+            let Ok(mut rx) = entry.rx.lock() else {
+                panic!("rx lock poisoned");
+            };
+            rx.total_received = initial_read;
+            rx.total_read = initial_read;
+            rx.num_read = initial_read as u32;
+            rx.current_window = initial_window;
+            rx.max_advertised_end = initial_end;
+            rx.last_upd_at = Instant::now().checked_sub(AUTOTUNE_INTERVAL * 2);
+        }
+        let mut stream = Stream::new(Arc::clone(&inner), Arc::clone(&entry));
+
+        let chunk = Bytes::from(vec![0x33u8; 32 * 1024]);
+        let mut read_buf = vec![0u8; 32 * 1024];
+        assert!(matches!(try_push_psh(&inner, &entry, &chunk), PushResult::Pushed));
+        assert!(stream.read_exact(&mut read_buf).await.is_ok());
+
+        let (total_read, current_window, max_advertised_end) = match entry.rx.lock() {
+            Ok(rx) => (rx.total_read, rx.current_window, rx.max_advertised_end),
+            Err(e) => panic!("rx lock poisoned: {e}"),
+        };
+        assert_eq!(current_window, base);
+        assert_eq!(max_advertised_end, initial_end);
+        let upd = match inner.send_queue.lock() {
+            Ok(sq) => sq.upd_pending.get(&2).copied(),
+            Err(e) => panic!("send_queue lock poisoned: {e}"),
+        };
+        let Some(upd) = upd else {
+            panic!("expected cmdUPD queued");
+        };
+        assert_eq!(upd.consumed, total_read as u32);
+        assert!(
+            total_read.saturating_add(u64::from(upd.window)) >= initial_end,
+            "advertised right edge regressed: total_read={total_read}, window={}, initial_end={initial_end}",
+            upd.window
+        );
     }
 }

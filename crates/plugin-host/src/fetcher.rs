@@ -12,7 +12,7 @@ use crate::verify::{TrustedKeyring, check_anti_rollback};
 const MAX_FETCH_REDIRECTS: usize = 5;
 
 /// Default GitHub repository slug hosting official plugin releases.
-pub const DEFAULT_GITHUB_REPO: &str = "toimc/trojan-rs";
+pub const DEFAULT_GITHUB_REPO: &str = "corevx/trojan-rs";
 
 /// Static release endpoint builder (avoids `api.github.com` unauthenticated rate limits).
 #[derive(Debug, Clone)]
@@ -267,7 +267,7 @@ impl PluginFetcher {
         let mut current = initial_url.to_owned();
         let mut from_https = false;
         for hop in 0..=MAX_FETCH_REDIRECTS {
-            validate_fetch_url(&current, self.allow_insecure_http, from_https)?;
+            validate_fetch_url(&current, self.allow_insecure_http, from_https, hop > 0)?;
             if current.starts_with("https://") {
                 from_https = true;
             }
@@ -289,13 +289,7 @@ impl PluginFetcher {
                         message: "redirect response missing Location header".to_owned(),
                     });
                 };
-                if !loc.starts_with("https://") && !loc.starts_with("http://") {
-                    return Err(PluginError::Fetch {
-                        url: current,
-                        message: format!("unsupported redirect Location '{loc}'"),
-                    });
-                }
-                current = loc.to_owned();
+                current = resolve_redirect_location(&current, loc)?;
                 continue;
             }
             if !status.is_success() {
@@ -325,12 +319,67 @@ impl PluginFetcher {
     }
 }
 
+fn resolve_redirect_location(base: &str, location: &str) -> Result<String, PluginError> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err(PluginError::Fetch {
+            url: base.to_owned(),
+            message: "redirect response has empty Location header".to_owned(),
+        });
+    }
+    if loc.starts_with("https://") || loc.starts_with("http://") {
+        return Ok(loc.to_owned());
+    }
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return Err(PluginError::Fetch {
+            url: base.to_owned(),
+            message: format!("cannot resolve relative redirect '{loc}' against base URL"),
+        });
+    };
+    if loc.starts_with("//") {
+        return Ok(format!("{scheme}:{loc}"));
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest.get(..authority_end).unwrap_or(rest);
+    if authority.is_empty() {
+        return Err(PluginError::Fetch {
+            url: base.to_owned(),
+            message: format!("cannot resolve relative redirect '{loc}' without base authority"),
+        });
+    }
+    let origin = format!("{scheme}://{authority}");
+    if loc.starts_with('/') {
+        return Ok(format!("{origin}{loc}"));
+    }
+    let path_and_more = rest.get(authority_end..).unwrap_or("");
+    let path = path_and_more.split(['?', '#']).next().unwrap_or("");
+    if loc.starts_with('?') {
+        let base_path = if path.is_empty() { "/" } else { path };
+        return Ok(format!("{origin}{base_path}{loc}"));
+    }
+    let dir = match path.rfind('/') {
+        Some(idx) => path.get(..=idx).unwrap_or("/"),
+        None => "/",
+    };
+    Ok(format!("{origin}{dir}{loc}"))
+}
+
 fn validate_fetch_url(
     url: &str,
     allow_insecure_http: bool,
     forbid_downgrade_from_https: bool,
+    is_redirect: bool,
 ) -> Result<(), PluginError> {
-    if url.starts_with("https://") {
+    if let Some(rest) = url.strip_prefix("https://") {
+        if is_redirect {
+            let host = extract_url_host(rest);
+            if host.eq_ignore_ascii_case("localhost") || is_disallowed_redirect_ip(host) {
+                return Err(PluginError::Fetch {
+                    url: url.to_owned(),
+                    message: format!("refusing redirect to disallowed host '{host}'"),
+                });
+            }
+        }
         return Ok(());
     }
     if let Some(rest) = url.strip_prefix("http://") {
@@ -354,20 +403,87 @@ fn validate_fetch_url(
     })
 }
 
-fn is_loopback_authority(after_scheme: &str) -> bool {
-    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
-    let authority = authority.split('?').next().unwrap_or(authority);
+fn extract_url_host(after_scheme: &str) -> &str {
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = after_scheme.get(..authority_end).unwrap_or(after_scheme);
     let authority = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if let Some(rest) = authority.strip_prefix('[') {
+    if let Some(rest) = authority.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
     } else {
         authority.split(':').next().unwrap_or("")
-    };
+    }
+}
+
+fn is_loopback_authority(after_scheme: &str) -> bool {
+    let host = extract_url_host(after_scheme);
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn is_disallowed_redirect_ip(host: &str) -> bool {
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    trojan_core::is_private_or_reserved_ip(ip)
 }
 
 /// Helper to read the lockfile epoch without instantiating a fetcher.
 pub fn locked_epoch_from_cache(cache: &PluginCache) -> Result<Option<u64>, PluginError> {
     let lock: Option<ManifestLock> = cache.read_lock()?;
     Ok(lock.and_then(|l| (l.manifest_epoch > 0).then_some(l.manifest_epoch)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_redirect_handles_relative_and_absolute_locations() {
+        let base = "https://github.com/corevx/trojan-rs/releases/latest/download/manifest.json";
+        assert_eq!(
+            resolve_redirect_location(base, "/corevx/trojan-rs/releases/download/v1/manifest.json")
+                .ok()
+                .as_deref(),
+            Some("https://github.com/corevx/trojan-rs/releases/download/v1/manifest.json")
+        );
+        assert_eq!(
+            resolve_redirect_location(base, "manifest-v2.json")
+                .ok()
+                .as_deref(),
+            Some("https://github.com/corevx/trojan-rs/releases/latest/download/manifest-v2.json")
+        );
+        assert_eq!(
+            resolve_redirect_location(base, "//cdn.example.com/plugin.bin")
+                .ok()
+                .as_deref(),
+            Some("https://cdn.example.com/plugin.bin")
+        );
+        assert_eq!(
+            resolve_redirect_location(base, "?token=abc")
+                .ok()
+                .as_deref(),
+            Some("https://github.com/corevx/trojan-rs/releases/latest/download/manifest.json?token=abc")
+        );
+    }
+
+    #[test]
+    fn validate_fetch_url_blocks_private_https_redirects() {
+        assert!(validate_fetch_url("https://127.0.0.1/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://localhost/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://10.0.0.1/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://192.168.1.1/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://169.254.169.254/latest/meta-data", false, true, true).is_err());
+        assert!(validate_fetch_url("https://[::1]/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://[fc00::1]/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://[fe80::1]/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://[::ffff:127.0.0.1]/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://[::ffff:0:127.0.0.1]/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://100.64.0.1/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://[2002:7f00:1::]/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://[2001::1]/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://[64:ff9b::127.0.0.1]/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://[::127.0.0.1]/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://objects.githubusercontent.com/bin", false, true, true).is_ok());
+    }
 }

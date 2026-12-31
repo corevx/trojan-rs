@@ -15,6 +15,9 @@ const MAX_CONFIG_LINE_BYTES: u64 = 16 * 1024;
 const MAX_CACHE_ENTRIES: usize = 16_384;
 const MAX_UDS_CONNS: usize = 256;
 const MAX_HTTP_INFLIGHT: usize = 64;
+const HTTP_TIMEOUT: Duration = Duration::from_millis(2200);
+const HTTP_SEMAPHORE_TIMEOUT: Duration = Duration::from_millis(500);
+const SINGLEFLIGHT_WAIT_TIMEOUT: Duration = Duration::from_millis(2800);
 
 #[derive(Debug, Deserialize)]
 struct AuthHttpConfig {
@@ -71,6 +74,8 @@ struct AuthResponse {
     allow: bool,
     #[serde(default)]
     cached: bool,
+    #[serde(default)]
+    transient: bool,
 }
 
 struct CacheEntry {
@@ -224,9 +229,27 @@ fn bind_private_uds(
     Ok(listener)
 }
 
+fn install_default_crypto_provider() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(feature = "tls-ring")]
+    {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Ok(())
+    }
+    #[cfg(all(not(feature = "tls-ring"), feature = "tls-aws-lc-rs"))]
+    {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        Ok(())
+    }
+    #[cfg(all(not(feature = "tls-ring"), not(feature = "tls-aws-lc-rs")))]
+    {
+        Err("plugin-auth-http requires either tls-ring or tls-aws-lc-rs feature".into())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    transport_tls::install_default_crypto_provider()?;
+    install_default_crypto_provider()?;
 
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut cfg_line = String::new();
@@ -250,7 +273,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let http_sem = Arc::new(Semaphore::new(MAX_HTTP_INFLIGHT));
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(5)))
+            .timeout_global(Some(HTTP_TIMEOUT))
             .max_redirects(0)
             .http_status_as_error(false)
             .build(),
@@ -298,7 +321,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         let mut line = String::new();
                         while let Ok(true) = read_bounded_line(&mut reader, MAX_UDS_LINE_BYTES, &mut line).await {
                             let Ok(req) = serde_json::from_str::<AuthRequest>(&line) else {
-                                let _ = w.write_all(b"{\"allow\":false,\"cached\":false}\n").await;
+                                let _ = w.write_all(b"{\"allow\":false,\"cached\":false,\"transient\":true}\n").await;
                                 let _ = w.flush().await;
                                 continue;
                             };
@@ -308,7 +331,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 .ok()
                                 .and_then(|m| m.get(&req.hash, now));
                             let resp = if let Some(allow) = cached {
-                                AuthResponse { allow, cached: true }
+                                AuthResponse { allow, cached: true, transient: false }
                             } else {
                                 // Per-hash singleflight so concurrent identical lookups share one upstream call.
                                 let mut leader_guard = None;
@@ -316,7 +339,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 let mut race_cached = None;
                                 {
                                     let Ok(mut guard) = inflight_c.lock() else {
-                                        let _ = w.write_all(b"{\"allow\":false,\"cached\":false}\n").await;
+                                        let _ = w.write_all(b"{\"allow\":false,\"cached\":false,\"transient\":true}\n").await;
                                         let _ = w.flush().await;
                                         continue;
                                     };
@@ -343,58 +366,82 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                     AuthResponse {
                                         allow,
                                         cached: true,
+                                        transient: false,
                                     }
                                 } else if let Some(wait) = follower_wait {
-                                    let _ = tokio::time::timeout(Duration::from_secs(6), wait).await;
+                                    let _ = tokio::time::timeout(SINGLEFLIGHT_WAIT_TIMEOUT, wait).await;
                                     let now = Instant::now();
                                     let coalesced = cache_c.lock().ok().and_then(|m| m.get(&req.hash, now));
-                                    AuthResponse {
-                                        allow: coalesced.unwrap_or(fail_open),
-                                        cached: coalesced.is_some(),
+                                    match coalesced {
+                                        Some(allow) => AuthResponse {
+                                            allow,
+                                            cached: true,
+                                            transient: false,
+                                        },
+                                        None => AuthResponse {
+                                            allow: fail_open,
+                                            cached: false,
+                                            transient: true,
+                                        },
                                     }
                                 } else {
                                     let _inflight_guard = leader_guard;
-                                    let allow = match http_sem_c.clone().acquire_owned().await {
-                                        Ok(_http_permit) => {
+                                    let outcome = match tokio::time::timeout(
+                                        HTTP_SEMAPHORE_TIMEOUT,
+                                        http_sem_c.clone().acquire_owned(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(_http_permit)) => {
                                             let url_c = url.clone();
                                             let hash_c = req.hash.clone();
                                             let a = agent_c.clone();
                                             let res = tokio::task::spawn_blocking(move || {
-                                                let body = match serde_json::to_vec(&AuthRequest { hash: hash_c }) {
-                                                    Ok(b) => b,
-                                                    Err(_) => return Ok(false),
-                                                };
-                                                a.post(&url_c)
+                                                let body = serde_json::to_vec(&AuthRequest { hash: hash_c })
+                                                    .ok()?;
+                                                let resp = a
+                                                    .post(&url_c)
                                                     .header("Content-Type", "application/json")
                                                     .send(body.as_slice())
-                                                    .map(|r| r.status().is_success())
+                                                    .ok()?;
+                                                Some(resp.status().as_u16())
                                             })
                                             .await;
                                             match res {
-                                                Ok(Ok(ok)) => {
-                                                    if let Ok(mut m) = cache_c.lock() {
-                                                        let now = Instant::now();
-                                                        m.insert(
-                                                            req.hash.clone(),
-                                                            CacheEntry {
-                                                                allow: ok,
-                                                                expires_at: now + ttl,
-                                                            },
-                                                            now,
-                                                        );
-                                                    }
-                                                    ok
-                                                }
-                                                _ => fail_open,
+                                                Ok(Some(200..=299)) => Some(true),
+                                                Ok(Some(401 | 403)) => Some(false),
+                                                _ => None,
                                             }
                                         }
-                                        Err(_) => fail_open,
+                                        _ => None,
+                                    };
+                                    let resp = match outcome {
+                                        Some(allow) => {
+                                            if let Ok(mut m) = cache_c.lock() {
+                                                let now = Instant::now();
+                                                m.insert(
+                                                    req.hash.clone(),
+                                                    CacheEntry {
+                                                        allow,
+                                                        expires_at: now + ttl,
+                                                    },
+                                                    now,
+                                                );
+                                            }
+                                            AuthResponse {
+                                                allow,
+                                                cached: false,
+                                                transient: false,
+                                            }
+                                        }
+                                        None => AuthResponse {
+                                            allow: fail_open,
+                                            cached: false,
+                                            transient: true,
+                                        },
                                     };
                                     drop(_inflight_guard);
-                                    AuthResponse {
-                                        allow,
-                                        cached: false,
-                                    }
+                                    resp
                                 }
                             };
                             if let Ok(out) = serde_json::to_string(&resp) {

@@ -38,6 +38,12 @@ pub(crate) enum FallbackPolicy {
     CloseOnUpgradedTunnel,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthSource {
+    StaticPolicy,
+    ExternalControlAuth,
+}
+
 pub(crate) async fn handle_tls_conn<S>(
     stream: S,
     peer: SocketAddr,
@@ -267,8 +273,15 @@ pub(crate) async fn handle_trojan_transport<S>(
                                     command,
                                     target,
                                 };
-                                handle_authenticated_request(stream, peer, request, &policy, state)
-                                    .await;
+                                handle_authenticated_request(
+                                    stream,
+                                    peer,
+                                    request,
+                                    &policy,
+                                    AuthSource::ExternalControlAuth,
+                                    state,
+                                )
+                                .await;
                                 return;
                             }
                             _ => {
@@ -333,7 +346,15 @@ pub(crate) async fn handle_trojan_transport<S>(
         }
         SniffOutcome::Trojan { request } => {
             drop(permit);
-            handle_authenticated_request(stream, peer, request, &policy, state).await;
+            handle_authenticated_request(
+                stream,
+                peer,
+                request,
+                &policy,
+                AuthSource::StaticPolicy,
+                state,
+            )
+            .await;
         }
     }
 }
@@ -343,6 +364,7 @@ async fn handle_authenticated_request<S>(
     peer: SocketAddr,
     request: TrojanRequest,
     policy: &trojan_core::ReloadablePolicy,
+    auth_source: AuthSource,
     state: Arc<ServerState>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -365,6 +387,12 @@ async fn handle_authenticated_request<S>(
         "trojan request authenticated"
     );
 
+    let forward_allowed = matches!(auth_source, AuthSource::ExternalControlAuth)
+        || policy
+            .forward_auth
+            .verify(request.user_hash.expose_bytes())
+            .is_some();
+
     match request.command {
         Command::Connect => {
             if request.is_mux_conn() {
@@ -372,10 +400,18 @@ async fn handle_authenticated_request<S>(
                     tracing::warn!(peer = %peer, user = %hash_prefix, "mux rejected in cascade reverse-only mode");
                     return;
                 }
+                if !forward_allowed {
+                    tracing::warn!(peer = %peer, user = %hash_prefix, "mux rejected for reverse-only credential");
+                    return;
+                }
                 handle_mux_session(stream, peer, request, state).await;
             } else {
                 if state.reverse_cfg.only {
                     tracing::warn!(peer = %peer, user = %hash_prefix, "connect rejected in cascade reverse-only mode");
+                    return;
+                }
+                if !forward_allowed {
+                    tracing::warn!(peer = %peer, user = %hash_prefix, "connect rejected for reverse-only credential");
                     return;
                 }
                 handle_connect(stream, peer, request, state).await;
@@ -386,11 +422,19 @@ async fn handle_authenticated_request<S>(
                 tracing::warn!(peer = %peer, user = %hash_prefix, "mux rejected in cascade reverse-only mode");
                 return;
             }
+            if !forward_allowed {
+                tracing::warn!(peer = %peer, user = %hash_prefix, "mux rejected for reverse-only credential");
+                return;
+            }
             handle_mux_session(stream, peer, request, state).await;
         }
         Command::UdpAssociate => {
             if state.reverse_cfg.only {
                 tracing::warn!(peer = %peer, user = %hash_prefix, "udp rejected in cascade reverse-only mode");
+                return;
+            }
+            if !forward_allowed {
+                tracing::warn!(peer = %peer, user = %hash_prefix, "udp rejected for reverse-only credential");
                 return;
             }
             handle_udp_associate(stream, peer, request, state).await;

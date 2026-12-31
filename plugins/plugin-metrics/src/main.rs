@@ -4,7 +4,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -14,7 +15,9 @@ use tokio::sync::{RwLock, Semaphore};
 const MAX_UDS_LINE_BYTES: u64 = 64 * 1024;
 const MAX_HTTP_HDR_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_SCRAPES: usize = 64;
+const MAX_UDS_CONNS: usize = 16;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const UDS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Deserialize)]
 struct MetricsPluginConfig {
@@ -46,7 +49,7 @@ pub struct MetricsSnapshot {
 }
 
 impl MetricsSnapshot {
-    pub fn render_prometheus(&self) -> String {
+    pub fn render_prometheus(&self, last_push_ts: u64) -> String {
         format!(
             "# HELP trojan_rs_active_connections Current active connections.\n\
              # TYPE trojan_rs_active_connections gauge\n\
@@ -65,13 +68,17 @@ impl MetricsSnapshot {
              trojan_rs_reverse_ports {}\n\
              # HELP trojan_rs_reload_version Current policy reload version.\n\
              # TYPE trojan_rs_reload_version counter\n\
-             trojan_rs_reload_version {}\n",
+             trojan_rs_reload_version {}\n\
+             # HELP trojan_rs_metrics_last_push_timestamp_seconds Unix epoch seconds of latest metrics push.\n\
+             # TYPE trojan_rs_metrics_last_push_timestamp_seconds gauge\n\
+             trojan_rs_metrics_last_push_timestamp_seconds {}\n",
             self.active_connections,
             self.bytes_tx,
             self.bytes_rx,
             self.fallback_hits,
             self.reverse_ports,
             self.reload_version,
+            last_push_ts,
         )
     }
 }
@@ -212,6 +219,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
 
     let snapshot = Arc::new(RwLock::new(MetricsSnapshot::default()));
+    let last_push_ts = Arc::new(AtomicU64::new(0));
     let listen_addr: SocketAddr = cfg.listen.parse()?;
     let http_listener = TcpListener::bind(listen_addr).await?;
     let scrape_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SCRAPES));
@@ -231,27 +239,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     });
 
     #[cfg(unix)]
-    if let Some(sock_str) = cfg
+    let uds_task: Option<tokio::task::JoinHandle<()>> = if let Some(sock_str) = cfg
         .sock_path
         .or_else(|| std::env::var("TROJAN_PLUGIN_SOCK").ok())
     {
         let sock = PathBuf::from(sock_str);
         let uds = bind_private_uds(&sock)?;
+        let uds_sem = Arc::new(Semaphore::new(MAX_UDS_CONNS));
         let snap = Arc::clone(&snapshot);
+        let push_ts = Arc::clone(&last_push_ts);
         let mut uds_shut = shut_rx.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             loop {
+                let permit = tokio::select! {
+                    _ = uds_shut.changed() => break,
+                    p = uds_sem.clone().acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
                 tokio::select! {
                     _ = uds_shut.changed() => break,
                     res = uds.accept() => {
                         let Ok((stream, _)) = res else { break };
                         let snap_c = Arc::clone(&snap);
+                        let push_ts_c = Arc::clone(&push_ts);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let mut reader = BufReader::new(stream);
                             let mut line = String::new();
                             while let Ok(true) = read_bounded_line(&mut reader, MAX_UDS_LINE_BYTES, &mut line).await {
                                 if let Ok(parsed) = serde_json::from_str::<MetricsSnapshot>(&line) {
                                     *snap_c.write().await = parsed;
+                                    let now_secs = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs();
+                                    push_ts_c.store(now_secs, Ordering::Relaxed);
                                 }
                             }
                         });
@@ -259,8 +283,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             }
             let _ = std::fs::remove_file(&sock);
-        });
-    }
+        }))
+    } else {
+        None
+    };
 
     loop {
         tokio::select! {
@@ -272,6 +298,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     continue;
                 };
                 let snap = Arc::clone(&snapshot);
+                let push_ts = Arc::clone(&last_push_ts);
                 tokio::spawn(async move {
                     let _permit = permit;
                     let Ok(Some(req_buf)) =
@@ -281,7 +308,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         return;
                     };
                     let resp = if is_metrics_path(&req_buf) {
-                        let body = snap.read().await.render_prometheus();
+                        let ts = push_ts.load(Ordering::Relaxed);
+                        let body = snap.read().await.render_prometheus(ts);
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -297,6 +325,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 });
             }
         }
+    }
+
+    #[cfg(unix)]
+    if let Some(handle) = uds_task {
+        let _ = tokio::time::timeout(UDS_SHUTDOWN_TIMEOUT, handle).await;
     }
     Ok(())
 }

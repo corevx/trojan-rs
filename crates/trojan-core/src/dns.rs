@@ -20,10 +20,12 @@ const NEGATIVE_DNS_CACHE_TTL: Duration = Duration::from_secs(3);
 pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 4096;
 
 /// Returns `true` for loopback, private (RFC1918), link-local/metadata, CGNAT,
-/// benchmarking (`198.18.0.0/15`), `0.0.0.0/8`, `192.0.0.0/24`, `240.0.0.0/4`,
+/// benchmarking (`198.18.0.0/15`, `2001:2::/48`), documentation (`2001:db8::/32`),
+/// discard-only (`100::/64`), `0.0.0.0/8`, `192.0.0.0/24`, `240.0.0.0/4`,
 /// multicast, broadcast, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), site-local
 /// (`fec0::/10`), 6to4 (`2002::/16`), Teredo (`2001::/32`),
-/// IPv4-compatible (`::a.b.c.d`), or IPv4-mapped equivalents.
+/// IPv4-compatible (`::a.b.c.d`), IPv4-translated (`::ffff:0:a.b.c.d`),
+/// or IPv4-mapped equivalents.
 pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_private_v4(v4),
@@ -45,6 +47,9 @@ pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
             let is_site_local = (first & 0xffc0) == 0xfec0;
             let is_6to4 = first == 0x2002;
             let is_teredo = first == 0x2001 && second == 0x0000;
+            let is_doc = first == 0x2001 && second == 0x0db8;
+            let is_benchmark_v6 = first == 0x2001 && second == 0x0002 && third == 0x0000;
+            let is_discard = first == 0x0100 && second == 0 && third == 0 && fourth == 0;
             let is_nat64_local = first == 0x0064 && second == 0xff9b && third == 0x0001;
             let is_nat64_well_known = first == 0x0064
                 && second == 0xff9b
@@ -58,7 +63,13 @@ pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
                 && fourth == 0
                 && fifth == 0
                 && sixth == 0;
-            if is_nat64_well_known {
+            let is_v4_translated = first == 0
+                && second == 0
+                && third == 0
+                && fourth == 0
+                && fifth == 0xffff
+                && sixth == 0;
+            if is_nat64_well_known || is_v4_translated {
                 let [a, b] = seventh.to_be_bytes();
                 let [c, d] = eighth.to_be_bytes();
                 return is_private_v4(Ipv4Addr::new(a, b, c, d));
@@ -76,6 +87,9 @@ pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
                 || is_site_local
                 || is_6to4
                 || is_teredo
+                || is_doc
+                || is_benchmark_v6
+                || is_discard
                 || is_nat64_local
         }
     }
@@ -346,7 +360,12 @@ mod tests {
             "::1",
             "::169.254.169.254",
             "::ffff:127.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
+            "100::1",
             "2001::1",
+            "2001:2::1",
+            "2001:db8::1",
             "2002:7f00:0001::1",
             "2002:a9fe:a9fe::1",
             "64:ff9b::169.254.169.254",
@@ -359,7 +378,13 @@ mod tests {
             let ip: IpAddr = s.parse().unwrap_or_else(|e| panic!("bad ip {s}: {e}"));
             assert!(is_private_or_reserved_ip(ip), "expected blocked: {s}");
         }
-        let allowed = ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "64:ff9b::8.8.8.8"];
+        let allowed = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "2606:4700:4700::1111",
+            "64:ff9b::8.8.8.8",
+            "::ffff:0:8.8.8.8",
+        ];
         for s in allowed {
             let ip: IpAddr = s.parse().unwrap_or_else(|e| panic!("bad ip {s}: {e}"));
             assert!(!is_private_or_reserved_ip(ip), "expected allowed: {s}");

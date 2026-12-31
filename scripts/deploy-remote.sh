@@ -332,14 +332,14 @@ if net_mode != "host":
                 args += ["-p", f"{hp}:{cport}"]
 for k in [*extra_cmd, *(cfg.get("Cmd") or [])]:
     args.append(f"CMD::{k}")
-with open(out_path, "w") as f:
+with open(out_path, "wb") as f:
     for a in args:
-        f.write(a + "\n")
+        f.write(a.encode("utf-8") + b"\0")
 PY
 
 DOCKER_RUN_FLAGS=()
 DOCKER_CMD_ARGS=()
-while IFS= read -r line; do
+while IFS= read -r -d '' line; do
     case "$line" in
         CMD::*) DOCKER_CMD_ARGS+=("${line#CMD::}") ;;
         *) DOCKER_RUN_FLAGS+=("$line") ;;
@@ -411,20 +411,37 @@ DRY_EOF
 
     TAR_NAME="$(basename "$IMAGE_TAR")"
     REMOTE_STAGE="/tmp/trojan-rs-deploy-$(date +%Y%m%d%H%M%S)-$$"
+    Q_STAGE=$(printf '%q' "$REMOTE_STAGE")
+    Q_SCRIPT=$(printf '%q' "${REMOTE_STAGE}/remote-cutover.sh")
+    Q_LOG=$(printf '%q' "${REMOTE_STAGE}/stdout.log")
+    Q_PID=$(printf '%q' "${REMOTE_STAGE}/pid")
+    Q_CONTAINER=$(printf '%q' "$CONTAINER_NAME")
+    REMOTE_CUTOVER_ARGS=$(printf '%q ' \
+        "${REMOTE_STAGE}/remote-cutover.sh" \
+        "$REMOTE_STAGE" \
+        "$IMAGE_TAG" \
+        "$SHA256_VAL" \
+        "$CONTAINER_NAME" \
+        "$HEALTH_PORT" \
+        "$SOAK_SEC" \
+        "$TAR_NAME" \
+        "$HEALTH_MODE" \
+        "$HEALTH_PATH" \
+        "$USE_IMAGE_USER")
     echo "[$host] Creating staging dir $REMOTE_STAGE..."
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "mkdir -p '$REMOTE_STAGE' && chmod 700 '$REMOTE_STAGE'"
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "mkdir -p ${Q_STAGE} && chmod 700 ${Q_STAGE}"
     echo "[$host] Uploading $TAR_NAME and remote-cutover.sh..."
     scp -q -o BatchMode=yes "$IMAGE_TAR" "$REMOTE_SCRIPT" "${host}:${REMOTE_STAGE}/"
     echo "[$host] Executing remote cutover with automatic rollback (SIGHUP-safe)..."
     ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 "$host" \
-        "chmod +x '${REMOTE_STAGE}/remote-cutover.sh' && (nohup setsid '${REMOTE_STAGE}/remote-cutover.sh' '${REMOTE_STAGE}' '${IMAGE_TAG}' '${SHA256_VAL}' '${CONTAINER_NAME}' '${HEALTH_PORT}' '${SOAK_SEC}' '${TAR_NAME}' '${HEALTH_MODE}' '${HEALTH_PATH}' '${USE_IMAGE_USER}' </dev/null >'${REMOTE_STAGE}/stdout.log' 2>&1 & echo \$! > '${REMOTE_STAGE}/pid') && while kill -0 \$(cat '${REMOTE_STAGE}/pid') 2>/dev/null; do sleep 1; done && cat '${REMOTE_STAGE}/stdout.log' 2>/dev/null || true" || true
+        "chmod +x ${Q_SCRIPT} && (nohup setsid ${REMOTE_CUTOVER_ARGS}</dev/null >${Q_LOG} 2>&1 & echo \$! > ${Q_PID}) && while kill -0 \$(cat ${Q_PID}) 2>/dev/null; do sleep 1; done && cat ${Q_LOG} 2>/dev/null || true" || true
     # Wait up to SOAK_SEC + 30s in case SSH dropped mid-restart while remote script finished cutover/rollback.
     echo "[$host] Verifying final remote container state..."
     WAIT_TIMEOUT=$((SOAK_SEC + 30))
     WAIT_DEADLINE=$(( $(date +%s) + WAIT_TIMEOUT ))
     STAGE_DONE=0
     while true; do
-        if ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" "test ! -d '$REMOTE_STAGE'" >/dev/null 2>&1; then
+        if ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" "test ! -d ${Q_STAGE}" >/dev/null 2>&1; then
             STAGE_DONE=1
             break
         fi
@@ -437,7 +454,7 @@ DRY_EOF
         echo "[$host] FAILED: remote staging dir $REMOTE_STAGE still present after ${WAIT_TIMEOUT}s" >&2
         exit 1
     fi
-    FINAL_STATE="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "if docker info >/dev/null 2>&1; then D=docker; else D='sudo -n docker'; fi; \$D inspect -f '{{.Config.Image}} {{.State.Running}} {{.RestartCount}}' '$CONTAINER_NAME'" 2>/dev/null || echo "UNKNOWN")"
+    FINAL_STATE="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "if docker info >/dev/null 2>&1; then D=docker; else D='sudo -n docker'; fi; \$D inspect -f '{{.Config.Image}} {{.State.Running}} {{.RestartCount}}' ${Q_CONTAINER}" 2>/dev/null || echo "UNKNOWN")"
     echo "[$host] Final state: $FINAL_STATE"
     case "$FINAL_STATE" in
         "${IMAGE_TAG} true 0")

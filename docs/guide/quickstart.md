@@ -4,7 +4,7 @@
 
 ## 环境要求
 
-- Rust `1.85+`（Workspace 使用 `edition = "2024"`，推荐 `1.92`）
+- Rust `1.88+`（Workspace 使用 `edition = "2024"`，推荐 `1.92`）
 - 默认 TLS 后端为 `aws-lc-rs`（编译期需要 `cmake` 与 C 编译器）
 - 可选切换为 `ring` 后端：`--no-default-features --features tls-ring`
 
@@ -50,7 +50,7 @@ docker run --rm --platform linux/amd64 \
 ## CLI 参数说明
 
 ```text
-trojan-rs [OPTIONS]
+trojan-rs [OPTIONS] [COMMAND]
 
 Options:
   -c, --config <CONFIG>        YAML 或 JSON 配置文件路径（默认 config.yaml）
@@ -58,6 +58,13 @@ Options:
       --log-level <LOG_LEVEL>  覆盖日志级别（trace, debug, info, warn, error）
   -h, --help                   打印帮助信息
   -V, --version                打印版本信息
+
+Commands:
+  plugin sync [--all] [--name <NAME>] [--allow-downgrade]
+                               从 GitHub Releases 或配置的镜像源下载插件
+  plugin list                  列出本地缓存与已配置的插件
+  plugin verify                重新校验所有缓存插件二进制的 SHA-256 摘要
+  plugin clean                 清理未在 manifest.lock.json 中记录的旧版本插件
 ```
 
 ::: tip 与 `trojan-go` 的参数差异
@@ -118,14 +125,14 @@ trojan-rs --config /etc/trojan-rs/config.yaml --check-config
 
 ```bash
 # 构建镜像（默认 aws-lc-rs）
-docker build -t trojan-rs:v0.1.0 .
+docker build -t trojan-rs:v0.4.4 .
 
 # 可选：使用 ring 后端构建
 docker build --build-arg CARGO_FEATURES="--no-default-features --features tls-ring" \
-  -t trojan-rs:v0.1.0-ring .
+  -t trojan-rs:v0.4.4-ring .
 
 # 验证版本
-docker run --rm trojan-rs:v0.1.0 --version
+docker run --rm trojan-rs:v0.4.4 --version
 
 # 启动服务
 docker run -d --name trojan-rs \
@@ -133,7 +140,7 @@ docker run -d --name trojan-rs \
   -v /path/to/config.yaml:/etc/trojan-rs/config.yaml:ro \
   -v /path/to/fullchain.pem:/etc/trojan-rs/cert.pem:ro \
   -v /path/to/privkey.pem:/etc/trojan-rs/key.pem:ro \
-  trojan-rs:v0.1.0 -c /etc/trojan-rs/config.yaml
+  trojan-rs:v0.4.4 -c /etc/trojan-rs/config.yaml
 ```
 
 ## 优雅停机与证书热重载

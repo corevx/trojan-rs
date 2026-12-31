@@ -18,6 +18,17 @@ use super::ServerState;
 use crate::smux_cfg::build_smux_config;
 use crate::util::{relay_split_bidirectional, relay_stream_and_split, wait_shutdown};
 
+const OUTBOUND_DIAL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn acquire_outbound_permit(
+    sem: &Arc<Semaphore>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    tokio::time::timeout(OUTBOUND_DIAL_WAIT_TIMEOUT, Arc::clone(sem).acquire_owned())
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
+
 pub(crate) async fn handle_connect<S>(
     stream: S,
     peer: SocketAddr,
@@ -26,6 +37,10 @@ pub(crate) async fn handle_connect<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let Some(_dial_permit) = acquire_outbound_permit(&state.limits.outbound_dial_sem).await else {
+        tracing::warn!(peer = %peer, target = %req.target, "global outbound dial concurrency limit reached");
+        return;
+    };
     let block_private = state.policy.load().egress_block_private;
     let upstream = match state.dialer.dial_tcp_direct(&req.target, block_private).await {
         Ok(s) => s,
@@ -57,6 +72,10 @@ pub(crate) async fn handle_udp_associate<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let Some(_dial_permit) = acquire_outbound_permit(&state.limits.outbound_dial_sem).await else {
+        tracing::warn!(peer = %peer, "global outbound dial concurrency limit reached for UDP associate");
+        return;
+    };
     // Paired IPv4 + IPv6 sockets avoid macOS/Linux IPV6_V6ONLY mismatches.
     let v4_sock = match UdpSocket::bind("0.0.0.0:0").await {
         Ok(s) => Arc::new(s),
@@ -293,6 +312,16 @@ pub(crate) async fn handle_mux_session<S>(
             };
             match cmd {
                 Command::Connect => {
+                    let Some(_dial_permit) =
+                        acquire_outbound_permit(&st.limits.outbound_dial_sem).await
+                    else {
+                        tracing::warn!(
+                            user = %hp,
+                            target = %target,
+                            "global outbound dial concurrency limit reached for mux connect"
+                        );
+                        return;
+                    };
                     let block_private = st.policy.load().egress_block_private;
                     if let Ok(upstream) = st.dialer.dial_tcp_direct(&target, block_private).await {
                         let _ = upstream.set_nodelay(true);

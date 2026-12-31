@@ -1314,3 +1314,89 @@ async fn forward_mux_v2_auto_negotiates_and_echoes() -> TestResult {
     echo_task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn reverse_only_user_rejected_on_forward_proxy() -> TestResult {
+    let dir = TempDir::new()?;
+    let (cert, key, pin) = gen_self_signed_cert(dir.path(), "localhost")?;
+    let (echo_addr, echo_task) = spawn_echo_server().await?;
+    let rev_port = pick_free_port().await?;
+
+    let mut cfg = base_server_cfg(cert, key, "fwd-secret").await?;
+    cfg.reverse.enabled = true;
+    cfg.reverse.users = vec![ReverseUserConfig {
+        name: Some("rev-agent".to_owned()),
+        password: SecretField::from("rev-only-secret"),
+        allow_ports: vec![rev_port.to_string()],
+        bind_host: "127.0.0.1".to_owned(),
+        max_listeners: 1,
+        same_user_preempt: Some(false),
+    }];
+    let (srv, _tx) = start_with_shutdown(cfg).await?;
+    let tls_addr = srv.tls_addr.ok_or("missing tls_addr")?;
+    let tls_conn = make_tls_connector("localhost", false, Some(pin))?;
+
+    let fwd_hash = UserHash::from_password("fwd-secret");
+    let rev_hash = UserHash::from_password("rev-only-secret");
+    let echo_target = TargetAddr::from_ip_port(echo_addr.ip(), echo_addr.port());
+
+    // 1. Reverse-only credential MUST still succeed for reverse tunnel bind.
+    assert_eq!(
+        try_raw_reverse_bind(tls_addr, &tls_conn, &rev_hash, rev_port, false).await?,
+        BindCode::Ok
+    );
+
+    // 2. Reverse-only credential MUST be rejected on forward CONNECT.
+    let mut s_conn = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    s_conn
+        .write_all(&build_request_header(&rev_hash, Command::Connect, &echo_target)?)
+        .await?;
+    s_conn.write_all(b"should-not-echo").await?;
+    s_conn.flush().await?;
+    let mut out = Vec::new();
+    match tokio::time::timeout(Duration::from_secs(2), s_conn.read_to_end(&mut out)).await? {
+        Ok(_) => assert!(out.is_empty(), "reverse-only user must be rejected on CONNECT"),
+        Err(e) => assert!(
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ),
+            "unexpected error closing rejected CONNECT: {e:?}"
+        ),
+    }
+
+    // 3. Reverse-only credential MUST be rejected on forward UDP Associate.
+    let udp_echo = UdpSocket::bind("127.0.0.1:0").await?;
+    let udp_addr = udp_echo.local_addr()?;
+    let mut s_udp = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    s_udp.write_all(&build_udp_associate_header(&rev_hash)?).await?;
+    let pkt = encode_udp_packet(
+        &TargetAddr::from_ip_port(udp_addr.ip(), udp_addr.port()),
+        b"blocked-udp",
+    )?;
+    s_udp.write_all(&pkt).await?;
+    s_udp.flush().await?;
+    let mut udp_out = Vec::new();
+    match tokio::time::timeout(Duration::from_secs(2), s_udp.read_to_end(&mut udp_out)).await? {
+        Ok(_) => assert!(udp_out.is_empty(), "reverse-only user must be rejected on UDP"),
+        Err(e) => assert!(
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ),
+            "unexpected error closing rejected UDP: {e:?}"
+        ),
+    }
+
+    // 4. Forward credential MUST still succeed on forward CONNECT.
+    let mut s_fwd = tls_conn.connect(TcpStream::connect(tls_addr).await?, None).await?;
+    s_fwd
+        .write_all(&build_request_header(&fwd_hash, Command::Connect, &echo_target)?)
+        .await?;
+    verify_echo(&mut s_fwd, b"fwd-secret-allowed").await?;
+    drop(s_fwd);
+
+    srv.shutdown_and_wait().await;
+    echo_task.abort();
+    Ok(())
+}

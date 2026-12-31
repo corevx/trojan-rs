@@ -53,6 +53,15 @@ impl IpQuotaTracker {
         }
     }
 
+    fn recompute_unlimited(&self, inner: &QuotaInner) {
+        let has_nonzero_override = inner
+            .users
+            .values()
+            .any(|state| state.limit.is_some_and(|l| l > 0));
+        self.unlimited
+            .store(inner.default_limit == 0 && !has_nonzero_override, Ordering::Release);
+    }
+
     /// Updates the default distinct-IP limit in place while preserving active IP counts.
     ///
     /// Note: connections admitted while `default_limit == 0` hold no-op guards and are
@@ -60,12 +69,7 @@ impl IpQuotaTracker {
     pub fn set_default_limit(&self, limit: usize) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.default_limit = limit;
-        let has_nonzero_override = inner
-            .users
-            .values()
-            .any(|state| state.limit.is_some_and(|l| l > 0));
-        self.unlimited
-            .store(limit == 0 && !has_nonzero_override, Ordering::Release);
+        self.recompute_unlimited(&inner);
     }
 
     /// Overrides the distinct-IP limit for a specific user (`0` = unlimited).
@@ -73,9 +77,7 @@ impl IpQuotaTracker {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let state = inner.users.entry(user.clone()).or_default();
         state.limit = Some(limit);
-        if limit > 0 {
-            self.unlimited.store(false, Ordering::Release);
-        }
+        self.recompute_unlimited(&inner);
     }
 
     /// Attempts to acquire an IP quota slot and returns a RAII guard that releases
@@ -228,5 +230,24 @@ mod tests {
         drop(g2);
         assert_eq!(tracker.active_ip_count(&user), 0);
         assert_eq!(tracker.ip_refcount(&user, mapped), 0);
+    }
+
+    #[test]
+    fn recomputes_unlimited_flag_when_user_limit_cleared() {
+        let tracker = IpQuotaTracker::new(0);
+        let user = UserHash::from_password("override-user");
+        assert!(tracker.unlimited.load(Ordering::Acquire));
+
+        tracker.set_user_limit(&user, 2);
+        assert!(!tracker.unlimited.load(Ordering::Acquire));
+
+        tracker.set_user_limit(&user, 0);
+        assert!(tracker.unlimited.load(Ordering::Acquire));
+
+        tracker.set_default_limit(1);
+        assert!(!tracker.unlimited.load(Ordering::Acquire));
+
+        tracker.set_default_limit(0);
+        assert!(tracker.unlimited.load(Ordering::Acquire));
     }
 }

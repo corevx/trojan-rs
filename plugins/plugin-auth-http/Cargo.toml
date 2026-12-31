@@ -8,15 +8,15 @@ license.workspace = true
 workspace = true
 
 [features]
-default = ["tls-aws-lc-rs"]
-tls-aws-lc-rs = ["transport-tls/tls-aws-lc-rs"]
-tls-ring = ["transport-tls/tls-ring"]
+default = ["tls-ring"]
+tls-ring = ["rustls/ring"]
+tls-aws-lc-rs = ["rustls/aws-lc-rs"]
 
 [dependencies]
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
-transport-tls.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]

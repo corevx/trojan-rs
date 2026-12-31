@@ -602,7 +602,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                                 && let Some(p) = payload_copy.0.get(..payload_copy.1)
                             {
                                 this.queue_control_frame(OP_PONG, p);
-                                let _ = this.poll_drain_outbound(cx);
+                                if let Poll::Ready(Err(err)) = this.poll_drain_outbound(cx) {
+                                    return Poll::Ready(Err(err));
+                                }
                             }
                             non_data_this_poll = non_data_this_poll.saturating_add(1);
                             if non_data_this_poll >= MAX_NON_DATA_FRAMES_PER_POLL {
@@ -618,6 +620,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                             }
                         }
                         OP_CLOSE => {
+                            if payload_copy.1 == 1 {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "invalid 1-byte WebSocket close frame payload",
+                                )));
+                            }
                             this.read_closed = true;
                             // Echo status code if present (>= 2 bytes), else empty Close.
                             let close_payload = if payload_copy.1 >= 2 {
