@@ -10,7 +10,8 @@ use tokio::task::JoinSet;
 use smux_shaped::{Session as SmuxSession, Version as SmuxVersion};
 use trojan_core::OutboundDialer;
 use trojan_proto::{
-    Command, TargetAddr, TrojanRequest, encode_udp_packet, read_udp_packet, safe_hash_prefix,
+    Command, MAX_UDP_PACKET_SIZE, TargetAddr, TrojanRequest, encode_udp_packet, read_udp_packet,
+    safe_hash_prefix,
 };
 
 use super::ServerState;
@@ -106,15 +107,15 @@ pub(crate) async fn handle_udp_associate<S>(
                 SocketAddr::V6(_) => v6_tx.is_some(),
             });
             if let Some(addr) = selected {
-                match addr {
-                    SocketAddr::V4(_) => {
-                        let _ = v4_tx.send_to(&pkt.payload, addr).await;
-                    }
-                    SocketAddr::V6(_) => {
-                        if let Some(ref s6) = v6_tx {
-                            let _ = s6.send_to(&pkt.payload, addr).await;
-                        }
-                    }
+                let sent_ok = match addr {
+                    SocketAddr::V4(_) => v4_tx.send_to(&pkt.payload, addr).await.is_ok(),
+                    SocketAddr::V6(_) => match v6_tx {
+                        Some(ref s6) => s6.send_to(&pkt.payload, addr).await.is_ok(),
+                        None => false,
+                    },
+                };
+                if sent_ok {
+                    state.metrics.add_bytes(pkt.payload.len() as u64, 0);
                 }
             }
         }
@@ -127,8 +128,10 @@ pub(crate) async fn handle_udp_associate<S>(
     let idle_timeout = state.timeouts.udp_idle;
 
     let write_to_client = async {
-        let mut buf4 = vec![0u8; 8192];
-        let mut buf6 = vec![0u8; 8192];
+        // Allocate +1 byte so oversized datagrams (> MAX_UDP_PACKET_SIZE) are detected
+        // and dropped instead of silently truncated.
+        let mut buf4 = vec![0u8; MAX_UDP_PACKET_SIZE + 1];
+        let mut buf6 = vec![0u8; MAX_UDP_PACKET_SIZE + 1];
         loop {
             let res = if let Some(ref s6) = v6_rx {
                 tokio::select! {
@@ -146,14 +149,26 @@ pub(crate) async fn handle_udp_associate<S>(
                 Ok(triple) => triple,
                 Err(_) => break,
             };
+            if n > MAX_UDP_PACKET_SIZE {
+                tracing::debug!(
+                    peer = %peer,
+                    src = %src_addr,
+                    size = n,
+                    max = MAX_UDP_PACKET_SIZE,
+                    "dropping oversized UDP datagram"
+                );
+                continue;
+            }
             touch(&la_rx);
             let buf = if is_v4 { &buf4 } else { &buf6 };
             let target = TargetAddr::from_ip_port(src_addr.ip(), src_addr.port());
             if let Some(payload) = buf.get(..n)
                 && let Ok(encoded) = encode_udp_packet(&target, payload)
-                && (sw.write_all(&encoded).await.is_err() || sw.flush().await.is_err())
             {
-                break;
+                if sw.write_all(&encoded).await.is_err() || sw.flush().await.is_err() {
+                    break;
+                }
+                state.metrics.add_bytes(0, payload.len() as u64);
             }
         }
     };

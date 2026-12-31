@@ -29,6 +29,15 @@ use crate::util::wait_shutdown;
 const PLAIN_HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Controls whether an unauthenticated Trojan connection is replayed to the HTTP
+/// fallback upstream or closed cleanly (to prevent leaking raw origin HTTP inside
+/// already-upgraded 101 tunnels such as WebSocket / HTTPUpgrade).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FallbackPolicy {
+    TransparentReplay,
+    CloseOnUpgradedTunnel,
+}
+
 pub(crate) async fn handle_tls_conn<S>(
     stream: S,
     peer: SocketAddr,
@@ -100,6 +109,7 @@ pub(crate) async fn handle_tls_conn<S>(
                                     peer,
                                     permit,
                                     deadline,
+                                    FallbackPolicy::CloseOnUpgradedTunnel,
                                     state,
                                 )
                                 .await;
@@ -129,7 +139,15 @@ pub(crate) async fn handle_tls_conn<S>(
                 }
                 InnerDemux::Trojan { prefix, stream } => {
                     let rew = RewindStream::from_prefixed(stream, BytesMut::from(prefix.as_slice()));
-                    handle_trojan_transport(rew, peer, permit, deadline, state).await;
+                    handle_trojan_transport(
+                        rew,
+                        peer,
+                        permit,
+                        deadline,
+                        FallbackPolicy::TransparentReplay,
+                        state,
+                    )
+                    .await;
                 }
             }
         }
@@ -155,7 +173,15 @@ pub(crate) async fn handle_plain_ws_conn(
 
     match ws_res {
         Ok(Ok(ServerHandshakeOutcome::Accepted(ws))) => {
-            handle_trojan_transport(RewindStream::new(ws), peer, permit, deadline, state).await;
+            handle_trojan_transport(
+                RewindStream::new(ws),
+                peer,
+                permit,
+                deadline,
+                FallbackPolicy::CloseOnUpgradedTunnel,
+                state,
+            )
+            .await;
         }
         Ok(Ok(ServerHandshakeOutcome::Rejected {
             stream, preread, ..
@@ -181,6 +207,7 @@ pub(crate) async fn handle_trojan_transport<S>(
     peer: SocketAddr,
     permit: OwnedSemaphorePermit,
     deadline: Instant,
+    fallback_policy: FallbackPolicy,
     state: Arc<ServerState>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -204,7 +231,6 @@ pub(crate) async fn handle_trojan_transport<S>(
             }
         }
     };
-    drop(permit);
 
     match outcome {
         SniffOutcome::Fallback {
@@ -235,6 +261,7 @@ pub(crate) async fn handle_trojan_transport<S>(
                         };
                         match tail_res {
                             Ok(Ok((command, target))) => {
+                                drop(permit);
                                 let request = TrojanRequest {
                                     user_hash,
                                     command,
@@ -256,24 +283,56 @@ pub(crate) async fn handle_trojan_transport<S>(
                         }
                     }
                 }
-                tracing::debug!(peer = %peer, "control-auth rejected; falling back");
-                let prefixed = PrefixedStream::new(prefix.to_vec(), stream);
-                handle_fallback(prefixed, peer, &state).await;
+                drop(permit);
+                match fallback_policy {
+                    FallbackPolicy::TransparentReplay => {
+                        tracing::debug!(peer = %peer, "control-auth rejected; falling back");
+                        let prefixed = PrefixedStream::new(prefix.to_vec(), stream);
+                        handle_fallback(prefixed, peer, &state).await;
+                    }
+                    FallbackPolicy::CloseOnUpgradedTunnel => {
+                        state.metrics.inc_fallback();
+                        tracing::debug!(peer = %peer, "control-auth rejected in upgraded tunnel; closing");
+                        stream.release();
+                    }
+                }
                 return;
             }
-            tracing::debug!(peer = %peer, reason = ?FallbackReason::AuthFailed, "falling back non-trojan connection");
-            handle_fallback(stream, peer, &state).await;
+            drop(permit);
+            match fallback_policy {
+                FallbackPolicy::TransparentReplay => {
+                    tracing::debug!(peer = %peer, reason = ?FallbackReason::AuthFailed, "falling back non-trojan connection");
+                    handle_fallback(stream, peer, &state).await;
+                }
+                FallbackPolicy::CloseOnUpgradedTunnel => {
+                    state.metrics.inc_fallback();
+                    tracing::debug!(peer = %peer, reason = ?FallbackReason::AuthFailed, "closing unauthenticated upgraded tunnel");
+                    stream.release();
+                }
+            }
         }
         SniffOutcome::Fallback { reason } => {
-            tracing::debug!(peer = %peer, reason = ?reason, "falling back non-trojan connection");
-            handle_fallback(stream, peer, &state).await;
+            drop(permit);
+            match fallback_policy {
+                FallbackPolicy::TransparentReplay => {
+                    tracing::debug!(peer = %peer, reason = ?reason, "falling back non-trojan connection");
+                    handle_fallback(stream, peer, &state).await;
+                }
+                FallbackPolicy::CloseOnUpgradedTunnel => {
+                    state.metrics.inc_fallback();
+                    tracing::debug!(peer = %peer, reason = ?reason, "closing non-trojan upgraded tunnel");
+                    stream.release();
+                }
+            }
         }
         SniffOutcome::MalformedAuthenticatedRequest => {
+            drop(permit);
             // Never rewind/replay a verified credential hash to fallback!
             tracing::debug!(peer = %peer, "closing malformed authenticated trojan request");
             stream.release();
         }
         SniffOutcome::Trojan { request } => {
+            drop(permit);
             handle_authenticated_request(stream, peer, request, &policy, state).await;
         }
     }

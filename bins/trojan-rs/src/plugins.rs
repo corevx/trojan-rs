@@ -39,6 +39,9 @@ mod enabled {
     };
 
     #[cfg(unix)]
+    use tokio::net::UnixListener;
+
+    #[cfg(unix)]
     use plugin_host::{PluginProcessSpec, PluginSupervisor};
 
     use super::PluginAction;
@@ -90,17 +93,29 @@ mod enabled {
     }
 
     /// Maps known official plugin binary names to their SIP003-Next role and optional payload mode.
-    pub fn infer_plugin_role(name: &str) -> (PluginRole, Option<PayloadMode>) {
+    /// Returns an error for unknown plugin names instead of silently defaulting to `OutboundTransport`.
+    pub fn infer_plugin_role(name: &str) -> Result<(PluginRole, Option<PayloadMode>), String> {
         match name {
-            "plugin-auth-http" => (PluginRole::ControlAuth, None),
-            "plugin-metrics" => (PluginRole::ControlMetrics, None),
-            "plugin-socks5" => (PluginRole::LocalInbound, None),
-            "plugin-httpupgrade" => (PluginRole::InboundTransport, Some(PayloadMode::TrojanPlain)),
-            "plugin-shadowtls" => (PluginRole::InboundTransport, Some(PayloadMode::TrojanPlain)),
-            "plugin-utls" => (PluginRole::OutboundTransport, None),
-            "plugin-router" => (PluginRole::ControlRouter, None),
-            _ => (PluginRole::OutboundTransport, None),
+            "plugin-auth-http" => Ok((PluginRole::ControlAuth, None)),
+            "plugin-metrics" => Ok((PluginRole::ControlMetrics, None)),
+            "plugin-socks5" => Ok((PluginRole::LocalInbound, None)),
+            "plugin-httpupgrade" => Ok((PluginRole::InboundTransport, Some(PayloadMode::TrojanPlain))),
+            "plugin-shadowtls" => Ok((PluginRole::InboundTransport, Some(PayloadMode::TrojanPlain))),
+            "plugin-utls" => Ok((PluginRole::OutboundTransport, None)),
+            "plugin-router" => Ok((PluginRole::ControlRouter, None)),
+            other => Err(format!(
+                "unknown plugin '{other}'; cannot infer SIP003-Next role safely"
+            )),
         }
+    }
+
+    /// Pre-bound inbound transport listener owned by [`PluginRuntime`] until handed to the server.
+    #[cfg(unix)]
+    pub struct ManagedInboundTransport {
+        pub name: String,
+        pub sock_path: PathBuf,
+        pub payload_mode: PayloadMode,
+        pub listener: UnixListener,
     }
 
     /// Manages enabled external SIP003-Next plugin subprocesses for the lifetime
@@ -113,7 +128,11 @@ mod enabled {
         control_metrics_sock: Option<PathBuf>,
         outbound_transport_sock: Option<PathBuf>,
         local_inbound_sock: Option<PathBuf>,
+        #[cfg(unix)]
+        local_inbound_listener: Option<UnixListener>,
         inbound_transport_socks: Vec<(String, PathBuf, PayloadMode)>,
+        #[cfg(unix)]
+        inbound_transport_listeners: Vec<ManagedInboundTransport>,
     }
 
     impl PluginRuntime {
@@ -127,7 +146,11 @@ mod enabled {
                 control_metrics_sock: None,
                 outbound_transport_sock: None,
                 local_inbound_sock: None,
+                #[cfg(unix)]
+                local_inbound_listener: None,
                 inbound_transport_socks: Vec::new(),
+                #[cfg(unix)]
+                inbound_transport_listeners: Vec::new(),
             }
         }
 
@@ -197,21 +220,74 @@ mod enabled {
             let mut runtime = Self::empty();
             for name in &enabled_names {
                 let Some(entry) = lock.installed.get(name) else {
+                    runtime.shutdown().await;
                     return Err(format!(
                         "plugin '{name}' is not recorded in manifest.lock.json after cache check"
                     )
                     .into());
                 };
                 let bin_path = cache.binary_path(&entry.name, &entry.version, &entry.target);
-                let (role, payload_mode) = infer_plugin_role(name);
+                let (role, payload_mode) = match infer_plugin_role(name) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        runtime.shutdown().await;
+                        return Err(e.into());
+                    }
+                };
+                if role == PluginRole::ControlRouter {
+                    runtime.shutdown().await;
+                    return Err(format!(
+                        "plugin '{name}' has role ControlRouter, which is not yet wired in this build"
+                    )
+                    .into());
+                }
+                let duplicate_role = match role {
+                    PluginRole::ControlAuth => runtime.control_auth_sock.is_some(),
+                    PluginRole::ControlMetrics => runtime.control_metrics_sock.is_some(),
+                    PluginRole::OutboundTransport => runtime.outbound_transport_sock.is_some(),
+                    PluginRole::LocalInbound => runtime.local_inbound_sock.is_some(),
+                    PluginRole::InboundTransport | PluginRole::ControlRouter => false,
+                };
+                if duplicate_role {
+                    runtime.shutdown().await;
+                    return Err(format!(
+                        "multiple plugins enabled for single-slot role {role:?} (conflict on '{name}')"
+                    )
+                    .into());
+                }
+
                 let sock_path = runtime_dir.join(format!("{name}.sock"));
 
-                let config_json = cfg
+                let config_json = match cfg
                     .plugin_configs
                     .get(name)
                     .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "{}".to_owned());
+                    .transpose()
+                {
+                    Ok(Some(s)) => s,
+                    Ok(None) => "{}".to_owned(),
+                    Err(e) => {
+                        runtime.shutdown().await;
+                        return Err(e.into());
+                    }
+                };
+
+                #[cfg(unix)]
+                let prebound_listener: Option<UnixListener> = if role.host_binds_socket() {
+                    match plugin_host::uds::bind_plugin_socket(&sock_path) {
+                        Ok(l) => Some(l),
+                        Err(e) => {
+                            runtime.shutdown().await;
+                            return Err(format!(
+                                "failed to pre-bind UDS '{}' for plugin '{name}': {e}",
+                                sock_path.display()
+                            )
+                            .into());
+                        }
+                    }
+                } else {
+                    None
+                };
 
                 #[cfg(unix)]
                 {
@@ -226,6 +302,9 @@ mod enabled {
                     let supervisor = match PluginSupervisor::start(spec).await {
                         Ok(s) => s,
                         Err(e) => {
+                            if prebound_listener.is_some() {
+                                let _ = std::fs::remove_file(&sock_path);
+                            }
                             runtime.shutdown().await;
                             return Err(format!("failed to start plugin '{name}': {e}").into());
                         }
@@ -255,13 +334,27 @@ mod enabled {
                     }
                     PluginRole::LocalInbound => {
                         runtime.local_inbound_sock = Some(sock_path);
+                        #[cfg(unix)]
+                        {
+                            runtime.local_inbound_listener = prebound_listener;
+                        }
                     }
                     PluginRole::InboundTransport => {
+                        let mode = payload_mode.unwrap_or(PayloadMode::TrojanPlain);
                         runtime.inbound_transport_socks.push((
                             name.clone(),
-                            sock_path,
-                            payload_mode.unwrap_or(PayloadMode::TrojanPlain),
+                            sock_path.clone(),
+                            mode,
                         ));
+                        #[cfg(unix)]
+                        if let Some(listener) = prebound_listener {
+                            runtime.inbound_transport_listeners.push(ManagedInboundTransport {
+                                name: name.clone(),
+                                sock_path,
+                                payload_mode: mode,
+                                listener,
+                            });
+                        }
                     }
                     PluginRole::ControlRouter => {}
                 }
@@ -290,15 +383,38 @@ mod enabled {
             &self.inbound_transport_socks
         }
 
+        #[cfg(unix)]
+        pub fn take_local_inbound(&mut self) -> Option<(PathBuf, UnixListener)> {
+            let sock = self.local_inbound_sock.clone()?;
+            let listener = self.local_inbound_listener.take()?;
+            Some((sock, listener))
+        }
+
+        #[cfg(unix)]
+        pub fn take_inbound_transports(&mut self) -> Vec<ManagedInboundTransport> {
+            std::mem::take(&mut self.inbound_transport_listeners)
+        }
+
         pub fn socket_for(&self, name: &str) -> Option<&Path> {
             self.sockets.get(name).map(PathBuf::as_path)
         }
 
-        /// Shuts down all supervised plugin subprocesses gracefully.
+        /// Shuts down all supervised plugin subprocesses gracefully and cleans up
+        /// any host-bound sockets that were never transferred to accept loops.
         pub async fn shutdown(self) {
             #[cfg(unix)]
-            for sup in self.supervisors {
-                sup.shutdown().await;
+            {
+                for sup in self.supervisors {
+                    sup.shutdown().await;
+                }
+                if self.local_inbound_listener.is_some()
+                    && let Some(ref sock) = self.local_inbound_sock
+                {
+                    let _ = std::fs::remove_file(sock);
+                }
+                for item in self.inbound_transport_listeners {
+                    let _ = std::fs::remove_file(&item.sock_path);
+                }
             }
         }
     }
@@ -438,27 +554,31 @@ mod enabled {
         fn infer_plugin_role_maps_official_plugins() {
             assert_eq!(
                 infer_plugin_role("plugin-auth-http"),
-                (PluginRole::ControlAuth, None)
+                Ok((PluginRole::ControlAuth, None))
             );
             assert_eq!(
                 infer_plugin_role("plugin-metrics"),
-                (PluginRole::ControlMetrics, None)
+                Ok((PluginRole::ControlMetrics, None))
             );
             assert_eq!(
                 infer_plugin_role("plugin-socks5"),
-                (PluginRole::LocalInbound, None)
+                Ok((PluginRole::LocalInbound, None))
             );
             assert_eq!(
                 infer_plugin_role("plugin-httpupgrade"),
-                (PluginRole::InboundTransport, Some(PayloadMode::TrojanPlain))
+                Ok((PluginRole::InboundTransport, Some(PayloadMode::TrojanPlain)))
             );
             assert_eq!(
                 infer_plugin_role("plugin-utls"),
-                (PluginRole::OutboundTransport, None)
+                Ok((PluginRole::OutboundTransport, None))
             );
+            assert!(infer_plugin_role("plugin-unknown-xyz").is_err());
         }
     }
 }
+
+#[cfg(all(feature = "plugins", unix))]
+pub use enabled::ManagedInboundTransport;
 
 #[cfg(feature = "plugins")]
 pub use enabled::{

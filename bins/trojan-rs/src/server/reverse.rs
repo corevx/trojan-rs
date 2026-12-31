@@ -16,6 +16,7 @@ use trojan_proto::{
 
 use super::ServerState;
 use super::accept::bind_high_backlog_listener;
+use super::control::ServerMetrics;
 use crate::smux_cfg::build_smux_config;
 use crate::util::{format_host_port, relay_split_bidirectional, wait_shutdown};
 
@@ -198,6 +199,7 @@ pub(crate) async fn handle_reverse_session<S>(
         let prx = preempt_rx.clone();
         let max_conns = state.reverse_cfg.max_conns_per_port;
         let stream_idle = state.reverse_cfg.stream_idle;
+        let metrics = Arc::clone(&state.metrics);
         let hp = hash_prefix.clone();
         tokio::spawn(async move {
             reverse_accept_loop(
@@ -211,6 +213,7 @@ pub(crate) async fn handle_reverse_session<S>(
                 prx,
                 max_conns,
                 stream_idle,
+                metrics,
                 port_guard,
             )
             .await;
@@ -290,6 +293,7 @@ async fn reverse_accept_loop(
     mut preempt_rx: watch::Receiver<bool>,
     max_conns: usize,
     stream_idle: Option<Duration>,
+    metrics: Arc<ServerMetrics>,
     port_guard: PortGuard,
 ) {
     let sem = Arc::new(Semaphore::new(max_conns));
@@ -345,11 +349,16 @@ async fn reverse_accept_loop(
 
         tracing::debug!(user = %hash_prefix, port, visitor = %visitor_addr, "reverse visitor accepted");
         let shut = dead_rx.clone();
+        let metrics_c = Arc::clone(&metrics);
         visitor_tasks.spawn(async move {
             let _permit = permit;
             let (vr, vw) = visitor.into_split();
             let (sr, sw) = stream.into_split();
-            let _ = relay_split_bidirectional(vr, vw, sr, sw, stream_idle, shut).await;
+            if let Ok((tx, rx)) =
+                relay_split_bidirectional(vr, vw, sr, sw, stream_idle, shut).await
+            {
+                metrics_c.add_bytes(tx, rx);
+            }
         });
     }
     drop(listener);

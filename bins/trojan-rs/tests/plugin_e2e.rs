@@ -89,11 +89,14 @@ fn mock_release_server_sync_verify_tamper_and_rollback() {
         PluginPlatformAsset {
             asset: asset_name.clone(),
             sha256: bin_sha.clone(),
+            size: None,
         },
     );
     let manifest = PluginManifest {
         manifest_epoch: 10,
         generated_at: None,
+        expires_at: None,
+        repo: None,
         plugins: vec![PluginEntry {
             name: "plugin-demo".to_owned(),
             version: "0.1.0".to_owned(),

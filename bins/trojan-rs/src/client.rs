@@ -142,24 +142,24 @@ pub async fn run_client(
     };
 
     #[cfg(feature = "plugins")]
-    let plugin_runtime = if !cfg.plugins.enabled.is_empty() {
+    let mut plugin_runtime = if !cfg.plugins.enabled.is_empty() {
         Some(crate::plugins::PluginRuntime::bootstrap(&cfg.plugins).await?)
     } else {
         None
     };
 
     #[cfg(all(feature = "plugins", unix))]
-    let resolved_local_inbound: Option<PathBuf> = cfg
+    let resolved_local_inbound: Option<(PathBuf, Option<tokio::net::UnixListener>)> = cfg
         .plugins
         .local_inbound_sock
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .map(|s| PathBuf::from(s.trim()))
+        .map(|s| (PathBuf::from(s.trim()), None))
         .or_else(|| {
             plugin_runtime
-                .as_ref()
-                .and_then(|rt| rt.local_inbound_sock())
-                .map(std::path::Path::to_path_buf)
+                .as_mut()
+                .and_then(|rt| rt.take_local_inbound())
+                .map(|(p, l)| (p, Some(l)))
         });
 
     #[cfg(all(feature = "plugins", unix))]
@@ -179,22 +179,25 @@ pub async fn run_client(
     let handshake_timeout = Duration::from_secs(cfg.handshake_timeout_secs.clamp(1, 15));
     let mut tasks = Vec::new();
     #[cfg(all(feature = "plugins", unix))]
-    if let Some(sock_path) = resolved_local_inbound {
+    if let Some((sock_path, prebound_listener)) = resolved_local_inbound {
         let stack = ClientTransportStack::from_parts(
             tls_connector.clone(),
             ws_cfg.clone(),
             handshake_timeout,
         );
         let fwd_remote = remote_addr.clone();
+        let fwd_sni = cfg.effective_sni().to_owned();
         let fwd_hash = Arc::clone(&user_hash);
         let fwd_shut = shutdown_rx.clone();
         let fwd_idle = (cfg.connect_idle_timeout_secs > 0)
             .then(|| Duration::from_secs(cfg.connect_idle_timeout_secs));
         let fwd_out_sock = resolved_outbound_sock.clone();
         tasks.push(tokio::spawn(async move {
-            if let Err(e) = run_local_inbound_uds_loop(
+            if let Err(e) = run_local_inbound_uds_loop_inner(
                 sock_path,
+                prebound_listener,
                 fwd_remote,
+                fwd_sni,
                 fwd_hash,
                 stack,
                 fwd_out_sock,
@@ -210,12 +213,20 @@ pub async fn run_client(
 
     #[cfg(all(feature = "plugins", unix))]
     let reverse_stack_override: Option<ClientTransportStack> = match resolved_outbound_sock {
-        Some(sock) => Some(build_plugin_uds_stack(
+        Some(sock) => match build_plugin_uds_stack(
             sock,
             &remote_addr,
             cfg.effective_sni(),
             handshake_timeout,
-        )?),
+        ) {
+            Ok(stack) => Some(stack),
+            Err(e) => {
+                if let Some(rt) = plugin_runtime.take() {
+                    rt.shutdown().await;
+                }
+                return Err(e.into());
+            }
+        },
         None => None,
     };
 
@@ -677,15 +688,45 @@ pub async fn run_local_inbound_uds_loop(
     stack: ClientTransportStack,
     outbound_plugin_sock: Option<PathBuf>,
     idle_timeout: Option<Duration>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_local_inbound_uds_loop_inner(
+        sock_path,
+        None,
+        remote_addr,
+        String::new(),
+        user_hash,
+        stack,
+        outbound_plugin_sock,
+        idle_timeout,
+        shutdown_rx,
+    )
+    .await
+}
+
+#[cfg(all(feature = "plugins", unix))]
+#[allow(clippy::too_many_arguments)]
+async fn run_local_inbound_uds_loop_inner(
+    sock_path: PathBuf,
+    prebound_listener: Option<tokio::net::UnixListener>,
+    remote_addr: String,
+    sni: String,
+    user_hash: Arc<UserHash>,
+    stack: ClientTransportStack,
+    outbound_plugin_sock: Option<PathBuf>,
+    idle_timeout: Option<Duration>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let effective_stack = if let Some(out_sock) = outbound_plugin_sock {
-        build_plugin_uds_stack(out_sock, &remote_addr, "", LOCAL_INBOUND_CONNECT_TIMEOUT)?
+        build_plugin_uds_stack(out_sock, &remote_addr, &sni, LOCAL_INBOUND_CONNECT_TIMEOUT)?
     } else {
         stack
     };
 
-    let listener = plugin_host::uds::bind_plugin_socket(&sock_path)?;
+    let listener = match prebound_listener {
+        Some(l) => l,
+        None => plugin_host::uds::bind_plugin_socket(&sock_path)?,
+    };
     tracing::info!(sock = %sock_path.display(), "listening on local-inbound UDS forward bridge");
 
     let sem = Arc::new(Semaphore::new(DEFAULT_LOCAL_INBOUND_MAX_CONNS));

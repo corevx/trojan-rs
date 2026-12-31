@@ -268,11 +268,86 @@ pub async fn start_server(
     let metrics = Arc::new(ServerMetrics::new());
 
     #[cfg(feature = "plugins")]
-    let plugin_runtime = if !cfg.plugins.enabled.is_empty() {
+    let mut plugin_runtime = if !cfg.plugins.enabled.is_empty() {
         Some(crate::plugins::PluginRuntime::bootstrap(&cfg.plugins).await?)
     } else {
         None
     };
+
+    #[cfg(feature = "plugins")]
+    let init_res = start_server_with_runtime(
+        cfg,
+        shutdown_tx,
+        shutdown_rx,
+        policy,
+        dialer,
+        registry,
+        metrics,
+        handshake_timeout,
+        connect_idle_timeout,
+        udp_idle_timeout,
+        mux_idle_timeout,
+        mux_smux_idle_timeout,
+        mux_concurrency,
+        reverse_only,
+        ws_cfg,
+        &mut plugin_runtime,
+    )
+    .await;
+    #[cfg(feature = "plugins")]
+    return match init_res {
+        Ok(mut server) => {
+            server.plugin_runtime = plugin_runtime;
+            Ok(server)
+        }
+        Err(err) => {
+            if let Some(rt) = plugin_runtime {
+                rt.shutdown().await;
+            }
+            Err(err)
+        }
+    };
+
+    #[cfg(not(feature = "plugins"))]
+    start_server_with_runtime(
+        cfg,
+        shutdown_tx,
+        shutdown_rx,
+        policy,
+        dialer,
+        registry,
+        metrics,
+        handshake_timeout,
+        connect_idle_timeout,
+        udp_idle_timeout,
+        mux_idle_timeout,
+        mux_smux_idle_timeout,
+        mux_concurrency,
+        reverse_only,
+        ws_cfg,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_server_with_runtime(
+    cfg: AppConfig,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    policy: HotSwap<ReloadablePolicy>,
+    dialer: Arc<DirectDialer>,
+    registry: Arc<PortRegistry>,
+    metrics: Arc<ServerMetrics>,
+    handshake_timeout: Duration,
+    connect_idle_timeout: Option<Duration>,
+    udp_idle_timeout: Option<Duration>,
+    mux_idle_timeout: Option<Duration>,
+    mux_smux_idle_timeout: u64,
+    mux_concurrency: Option<usize>,
+    reverse_only: bool,
+    ws_cfg: WsServerConfig,
+    #[cfg(feature = "plugins")] plugin_runtime: &mut Option<crate::plugins::PluginRuntime>,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
 
     #[cfg(feature = "plugins")]
     let control_auth: Option<Arc<ControlAuthClient>> = plugin_runtime
@@ -496,114 +571,105 @@ pub async fn start_server(
     }
 
     #[cfg(all(feature = "plugins", unix))]
-    for ip_cfg in &cfg.plugins.inbound_plugins {
-        let sock_path = std::path::PathBuf::from(ip_cfg.sock_path.trim());
-        let host_binds = plugin_host::PluginRole::InboundTransport.host_binds_socket();
-        let listener = if host_binds {
-            plugin_host::uds::bind_plugin_socket(&sock_path)?
-        } else {
-            return Err("inbound plugin role must be host-bound".into());
-        };
-        let is_tls_raw = ip_cfg.payload_mode == "tls-raw";
-        let acceptor_opt = tls_acceptor_for_plugins.clone();
-        if is_tls_raw && acceptor_opt.is_none() {
-            return Err(format!(
-                "inbound plugin '{}' specifies payload_mode='tls-raw' but TLS acceptor is not configured",
-                ip_cfg.name
-            )
-            .into());
-        }
-        let supervisor = if let Some(bin_str) = ip_cfg.bin_path.as_deref().filter(|s| !s.trim().is_empty()) {
-            let mut spec = plugin_host::PluginProcessSpec::new(
-                ip_cfg.name.clone(),
-                plugin_host::PluginRole::InboundTransport,
-                std::path::PathBuf::from(bin_str.trim()),
-                sock_path.clone(),
-                ip_cfg.config_json.clone().unwrap_or_else(|| "{}".to_owned()),
-            );
-            spec.payload_mode = Some(if is_tls_raw {
-                plugin_host::PayloadMode::TlsRaw
-            } else {
-                plugin_host::PayloadMode::TrojanPlain
-            });
-            Some(plugin_host::PluginSupervisor::start(spec).await?)
-        } else {
-            None
-        };
+    {
+        let mut bound_inbound_socks = std::collections::HashSet::<PathBuf>::new();
 
-        let st = Arc::clone(&state);
-        let ct = Arc::clone(&conn_tasks);
-        let mut shut = shutdown_rx.clone();
-        let sock_cleanup = sock_path.clone();
-        tracing::info!(
-            plugin = %ip_cfg.name,
-            sock = %sock_path.display(),
-            payload_mode = %ip_cfg.payload_mode,
-            "listening on SIP003-Next UDS inbound bridge"
-        );
-        bg_tasks.push(tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = crate::util::wait_shutdown(&mut shut) => break,
-                    accept_res = listener.accept() => {
-                        let Ok((mut unix_stream, _)) = accept_res else {
-                            break;
-                        };
-                        let Ok(permit) = Arc::clone(&st.limits.handshake_sem).try_acquire_owned() else {
-                            continue;
-                        };
-                        let st_conn = Arc::clone(&st);
-                        let acc_conn = acceptor_opt.clone();
-                        let fut = async move {
-                            let meta = match tokio::time::timeout(
-                                st_conn.timeouts.handshake,
-                                plugin_host::ConnMeta::read_from(&mut unix_stream),
-                            )
-                            .await
-                            {
-                                Ok(Ok(m)) => m,
-                                Ok(Err(e)) => {
-                                    tracing::debug!(error = %e, "invalid UDS ConnMeta header");
-                                    return;
-                                }
-                                Err(_) => {
-                                    tracing::debug!("UDS ConnMeta read timeout");
-                                    return;
-                                }
-                            };
-                            let peer = meta.peer_addr;
-                            if is_tls_raw {
-                                if let Some(acc) = acc_conn {
-                                    handle_tls_conn(unix_stream, peer, acc, permit, st_conn).await;
-                                }
-                            } else {
-                                let deadline = tokio::time::Instant::now() + st_conn.timeouts.handshake;
-                                handshake::handle_trojan_transport(
-                                    trojan_proto::RewindStream::new(unix_stream),
-                                    peer,
-                                    permit,
-                                    deadline,
-                                    st_conn,
-                                )
-                                .await;
-                            }
-                        };
-                        if let Ok(mut set) = ct.lock() {
-                            while set.try_join_next().is_some() {}
-                            set.spawn(fut);
-                        } else {
-                            tokio::spawn(fut);
-                        }
+        // 1. Wire managed InboundTransport plugins from PluginRuntime (pre-bound before spawn).
+        if let Some(rt) = plugin_runtime.as_mut() {
+            for managed in rt.take_inbound_transports() {
+                if !bound_inbound_socks.insert(managed.sock_path.clone()) {
+                    return Err(format!(
+                        "conflicting inbound transport UDS path '{}' for plugin '{}'",
+                        managed.sock_path.display(),
+                        managed.name
+                    )
+                    .into());
+                }
+                let is_tls_raw = matches!(managed.payload_mode, plugin_host::PayloadMode::TlsRaw);
+                if is_tls_raw && tls_acceptor_for_plugins.is_none() {
+                    return Err(format!(
+                        "inbound plugin '{}' specifies payload_mode='tls-raw' but TLS acceptor is not configured",
+                        managed.name
+                    )
+                    .into());
+                }
+                bg_tasks.push(spawn_uds_inbound_bridge(
+                    managed.name,
+                    managed.sock_path,
+                    managed.listener,
+                    is_tls_raw,
+                    tls_acceptor_for_plugins.clone(),
+                    None,
+                    true,
+                    Arc::clone(&state),
+                    Arc::clone(&conn_tasks),
+                    shutdown_rx.clone(),
+                ));
+            }
+        }
+
+        // 2. Wire manual cfg.plugins.inbound_plugins entries (error on duplicate sock_path).
+        for ip_cfg in &cfg.plugins.inbound_plugins {
+            let sock_path = std::path::PathBuf::from(ip_cfg.sock_path.trim());
+            if !bound_inbound_socks.insert(sock_path.clone()) {
+                return Err(format!(
+                    "conflicting inbound plugin UDS path '{}' for plugin '{}'",
+                    sock_path.display(),
+                    ip_cfg.name
+                )
+                .into());
+            }
+            let host_binds = plugin_host::PluginRole::InboundTransport.host_binds_socket();
+            let listener = if host_binds {
+                plugin_host::uds::bind_plugin_socket(&sock_path)?
+            } else {
+                return Err("inbound plugin role must be host-bound".into());
+            };
+            let is_tls_raw = ip_cfg.payload_mode == "tls-raw";
+            let acceptor_opt = tls_acceptor_for_plugins.clone();
+            if is_tls_raw && acceptor_opt.is_none() {
+                return Err(format!(
+                    "inbound plugin '{}' specifies payload_mode='tls-raw' but TLS acceptor is not configured",
+                    ip_cfg.name
+                )
+                .into());
+            }
+            let supervisor = if let Some(bin_str) = ip_cfg.bin_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                let mut spec = plugin_host::PluginProcessSpec::new(
+                    ip_cfg.name.clone(),
+                    plugin_host::PluginRole::InboundTransport,
+                    std::path::PathBuf::from(bin_str.trim()),
+                    sock_path.clone(),
+                    ip_cfg.config_json.clone().unwrap_or_else(|| "{}".to_owned()),
+                );
+                spec.payload_mode = Some(if is_tls_raw {
+                    plugin_host::PayloadMode::TlsRaw
+                } else {
+                    plugin_host::PayloadMode::TrojanPlain
+                });
+                match plugin_host::PluginSupervisor::start(spec).await {
+                    Ok(sup) => Some(sup),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&sock_path);
+                        return Err(e.into());
                     }
                 }
-            }
-            if let Some(sup) = supervisor {
-                sup.shutdown().await;
-            }
-            if host_binds {
-                let _ = std::fs::remove_file(&sock_cleanup);
-            }
-        }));
+            } else {
+                None
+            };
+            bg_tasks.push(spawn_uds_inbound_bridge(
+                ip_cfg.name.clone(),
+                sock_path,
+                listener,
+                is_tls_raw,
+                acceptor_opt,
+                supervisor,
+                host_binds,
+                Arc::clone(&state),
+                Arc::clone(&conn_tasks),
+                shutdown_rx.clone(),
+            ));
+        }
     }
 
     #[cfg(not(all(feature = "plugins", unix)))]
@@ -623,7 +689,94 @@ pub async fn start_server(
         bg_tasks,
         conn_tasks,
         #[cfg(feature = "plugins")]
-        plugin_runtime,
+        plugin_runtime: None,
+    })
+}
+
+#[cfg(all(feature = "plugins", unix))]
+#[allow(clippy::too_many_arguments)]
+fn spawn_uds_inbound_bridge(
+    plugin_name: String,
+    sock_path: PathBuf,
+    listener: tokio::net::UnixListener,
+    is_tls_raw: bool,
+    acceptor_opt: Option<tokio_rustls::TlsAcceptor>,
+    supervisor: Option<plugin_host::PluginSupervisor>,
+    host_binds: bool,
+    state: Arc<ServerState>,
+    conn_tasks: Arc<Mutex<JoinSet<()>>>,
+    mut shut: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    let payload_mode = if is_tls_raw { "tls-raw" } else { "trojan-plain" };
+    tracing::info!(
+        plugin = %plugin_name,
+        sock = %sock_path.display(),
+        payload_mode,
+        "listening on SIP003-Next UDS inbound bridge"
+    );
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = crate::util::wait_shutdown(&mut shut) => break,
+                accept_res = listener.accept() => {
+                    let Ok((mut unix_stream, _)) = accept_res else {
+                        break;
+                    };
+                    let Ok(permit) = Arc::clone(&state.limits.handshake_sem).try_acquire_owned() else {
+                        continue;
+                    };
+                    let st_conn = Arc::clone(&state);
+                    let acc_conn = acceptor_opt.clone();
+                    let fut = async move {
+                        let meta = match tokio::time::timeout(
+                            st_conn.timeouts.handshake,
+                            plugin_host::ConnMeta::read_from(&mut unix_stream),
+                        )
+                        .await
+                        {
+                            Ok(Ok(m)) => m,
+                            Ok(Err(e)) => {
+                                tracing::debug!(error = %e, "invalid UDS ConnMeta header");
+                                return;
+                            }
+                            Err(_) => {
+                                tracing::debug!("UDS ConnMeta read timeout");
+                                return;
+                            }
+                        };
+                        let peer = meta.peer_addr;
+                        if is_tls_raw {
+                            if let Some(acc) = acc_conn {
+                                handle_tls_conn(unix_stream, peer, acc, permit, st_conn).await;
+                            }
+                        } else {
+                            let deadline = tokio::time::Instant::now() + st_conn.timeouts.handshake;
+                            handshake::handle_trojan_transport(
+                                trojan_proto::RewindStream::new(unix_stream),
+                                peer,
+                                permit,
+                                deadline,
+                                handshake::FallbackPolicy::CloseOnUpgradedTunnel,
+                                st_conn,
+                            )
+                            .await;
+                        }
+                    };
+                    if let Ok(mut set) = conn_tasks.lock() {
+                        while set.try_join_next().is_some() {}
+                        set.spawn(fut);
+                    } else {
+                        tokio::spawn(fut);
+                    }
+                }
+            }
+        }
+        if let Some(sup) = supervisor {
+            sup.shutdown().await;
+        }
+        if host_binds {
+            let _ = std::fs::remove_file(&sock_path);
+        }
     })
 }
 

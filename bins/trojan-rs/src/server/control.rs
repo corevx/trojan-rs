@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 #[cfg(all(feature = "plugins", unix))]
 use tokio::sync::watch;
 #[cfg(all(feature = "plugins", unix))]
@@ -37,18 +38,49 @@ struct AuthUdsResponse {
     allow: bool,
 }
 
-/// Optional external `control-auth` UDS client with a bounded positive+negative cache.
+/// Error category for external `control-auth` UDS queries.
+/// Only authoritative `Ok(false)` responses may be negative-cached for `DEFAULT_AUTH_CACHE_TTL`.
+#[derive(Debug)]
+enum ControlAuthError {
+    Io(std::io::Error),
+    Timeout,
+    Protocol(String),
+}
+
+struct AuthCacheState {
+    map: HashMap<String, AuthCacheEntry>,
+    order: VecDeque<String>,
+}
+
+impl AuthCacheState {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+/// Optional external `control-auth` UDS client with an O(1) bounded positive+negative cache
+/// and per-hash singleflight coalescing.
 ///
 /// Protocol (1 JSON line per request/response):
 /// - Request:  `{"hash":"<56-hex>"}\n`
 /// - Response: `{"allow":true|false}\n`
 ///
-/// Any UDS connection, timeout, or parse error fails closed (`false`).
+/// Any UDS connection, timeout, or parse error fails closed (`false`) without
+/// poisoning the 30s negative cache.
 pub struct ControlAuthClient {
     sock_path: PathBuf,
     ttl: Duration,
     max_entries: usize,
-    cache: Mutex<HashMap<String, AuthCacheEntry>>,
+    cache: Mutex<AuthCacheState>,
+    inflight: Mutex<HashMap<String, Arc<Notify>>>,
 }
 
 impl ControlAuthClient {
@@ -61,7 +93,8 @@ impl ControlAuthClient {
             sock_path,
             ttl,
             max_entries,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(AuthCacheState::new()),
+            inflight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -79,16 +112,16 @@ impl ControlAuthClient {
     /// Looks up a cached decision for `hash_hex` at instant `now`.
     pub fn cache_lookup(&self, hash_hex: &str, now: Instant) -> Option<bool> {
         let mut guard = self.cache.lock().ok()?;
-        let entry = guard.get(hash_hex).copied()?;
+        let entry = guard.map.get(hash_hex).copied()?;
         if entry.expires_at > now {
             Some(entry.allow)
         } else {
-            guard.remove(hash_hex);
+            guard.map.remove(hash_hex);
             None
         }
     }
 
-    /// Inserts a positive or negative decision into the bounded cache.
+    /// Inserts a positive or negative decision into the O(1) bounded FIFO cache.
     pub fn cache_insert(&self, hash_hex: String, allow: bool, now: Instant) {
         if self.max_entries == 0 || self.ttl.is_zero() {
             return;
@@ -96,18 +129,18 @@ impl ControlAuthClient {
         let Ok(mut guard) = self.cache.lock() else {
             return;
         };
-        if !guard.contains_key(&hash_hex) && guard.len() >= self.max_entries {
-            guard.retain(|_, v| v.expires_at > now);
-            if guard.len() >= self.max_entries
-                && let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, v)| v.expires_at)
-                    .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest_key);
+        let is_new = !guard.map.contains_key(&hash_hex);
+        if is_new {
+            // Amortized O(1): pop stale/removed keys from the front until below capacity.
+            while guard.map.len() >= self.max_entries {
+                let Some(oldest_key) = guard.order.pop_front() else {
+                    break;
+                };
+                guard.map.remove(&oldest_key);
             }
+            guard.order.push_back(hash_hex.clone());
         }
-        guard.insert(
+        guard.map.insert(
             hash_hex,
             AuthCacheEntry {
                 allow,
@@ -118,29 +151,77 @@ impl ControlAuthClient {
 
     #[cfg(test)]
     pub(crate) fn cache_len(&self) -> usize {
-        self.cache.lock().map(|g| g.len()).unwrap_or(0)
+        self.cache.lock().map(|g| g.map.len()).unwrap_or(0)
     }
 
-    /// Checks a `UserHash` against the cache, falling back to the `control-auth` UDS.
+    /// Checks a `UserHash` against the cache, coalescing concurrent lookups per hash,
+    /// falling back to the `control-auth` UDS.
     ///
-    /// Fails closed on any I/O, timeout, or protocol error.
+    /// Fails closed on any I/O, timeout, or protocol error without writing a 30s negative entry.
     pub async fn check_hash(&self, user_hash: &UserHash) -> bool {
         let hash_hex = user_hash.expose_str();
         if hash_hex.len() != 56 {
             return false;
         }
-        let now = Instant::now();
-        if let Some(cached) = self.cache_lookup(hash_hex, now) {
+        if let Some(cached) = self.cache_lookup(hash_hex, Instant::now()) {
             return cached;
         }
 
-        let allow = self.query_uds(hash_hex).await;
-        self.cache_insert(hash_hex.to_owned(), allow, Instant::now());
+        // Singleflight: coalesce concurrent identical misses onto a single UDS roundtrip.
+        let waiter = {
+            let Ok(mut inf) = self.inflight.lock() else {
+                return false;
+            };
+            if let Some(notify) = inf.get(hash_hex) {
+                Some(Arc::clone(notify))
+            } else {
+                inf.insert(hash_hex.to_owned(), Arc::new(Notify::new()));
+                None
+            }
+        };
+
+        if let Some(notify) = waiter {
+            notify.notified().await;
+            return self.cache_lookup(hash_hex, Instant::now()).unwrap_or(false);
+        }
+
+        let res = self.query_uds(hash_hex).await;
+        let allow = match res {
+            Ok(decision) => {
+                self.cache_insert(hash_hex.to_owned(), decision, Instant::now());
+                decision
+            }
+            Err(err) => {
+                match err {
+                    ControlAuthError::Io(e) => tracing::debug!(
+                        sock = %self.sock_path.display(),
+                        error = %e,
+                        "control-auth UDS query failed (fail-closed, not cached)"
+                    ),
+                    ControlAuthError::Timeout => tracing::debug!(
+                        sock = %self.sock_path.display(),
+                        "control-auth UDS query timed out (fail-closed, not cached)"
+                    ),
+                    ControlAuthError::Protocol(msg) => tracing::debug!(
+                        sock = %self.sock_path.display(),
+                        error = %msg,
+                        "control-auth UDS protocol error (fail-closed, not cached)"
+                    ),
+                }
+                false
+            }
+        };
+
+        if let Ok(mut inf) = self.inflight.lock()
+            && let Some(notify) = inf.remove(hash_hex)
+        {
+            notify.notify_waiters();
+        }
         allow
     }
 
     #[cfg(unix)]
-    async fn query_uds(&self, hash_hex: &str) -> bool {
+    async fn query_uds(&self, hash_hex: &str) -> Result<bool, ControlAuthError> {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::UnixStream;
 
@@ -149,49 +230,43 @@ impl ControlAuthClient {
                 s.push('\n');
                 s
             }
-            Err(_) => return false,
+            Err(e) => return Err(ControlAuthError::Protocol(e.to_string())),
         };
 
         let result = tokio::time::timeout(AUTH_UDS_TIMEOUT, async {
-            let mut stream = UnixStream::connect(&self.sock_path).await?;
-            stream.write_all(req_line.as_bytes()).await?;
-            stream.flush().await?;
+            let mut stream = UnixStream::connect(&self.sock_path)
+                .await
+                .map_err(ControlAuthError::Io)?;
+            stream
+                .write_all(req_line.as_bytes())
+                .await
+                .map_err(ControlAuthError::Io)?;
+            stream.flush().await.map_err(ControlAuthError::Io)?;
 
             let mut reader = BufReader::new(stream).take(4096);
             let mut resp_line = String::new();
-            let n = reader.read_line(&mut resp_line).await?;
+            let n = reader
+                .read_line(&mut resp_line)
+                .await
+                .map_err(ControlAuthError::Io)?;
             if n == 0 {
-                return Ok::<bool, std::io::Error>(false);
+                return Err(ControlAuthError::Protocol("empty UDS response".to_owned()));
             }
             let parsed: AuthUdsResponse = serde_json::from_str(resp_line.trim())
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                .map_err(|e| ControlAuthError::Protocol(e.to_string()))?;
             Ok(parsed.allow)
         })
         .await;
 
         match result {
-            Ok(Ok(allow)) => allow,
-            Ok(Err(err)) => {
-                tracing::debug!(
-                    sock = %self.sock_path.display(),
-                    error = %err,
-                    "control-auth UDS query failed (fail-closed)"
-                );
-                false
-            }
-            Err(_) => {
-                tracing::debug!(
-                    sock = %self.sock_path.display(),
-                    "control-auth UDS query timed out (fail-closed)"
-                );
-                false
-            }
+            Ok(inner) => inner,
+            Err(_) => Err(ControlAuthError::Timeout),
         }
     }
 
     #[cfg(not(unix))]
-    async fn query_uds(&self, _hash_hex: &str) -> bool {
-        false
+    async fn query_uds(&self, _hash_hex: &str) -> Result<bool, ControlAuthError> {
+        Err(ControlAuthError::Protocol("unix sockets unavailable".to_owned()))
     }
 }
 
@@ -445,8 +520,9 @@ mod tests {
         assert!(client.check_hash(&allowed_hash).await);
         let _ = server.await;
 
-        // Unknown hash queries closed socket and fails closed.
+        // Unknown hash queries closed socket and fails closed WITHOUT poisoning 30s negative cache.
         let denied_hash = UserHash::from_password("unknown-user");
         assert!(!client.check_hash(&denied_hash).await);
+        assert_eq!(client.cache_lookup(denied_hash.expose_str(), Instant::now()), None);
     }
 }
