@@ -1,7 +1,10 @@
 mod accept;
+pub mod control;
 mod handshake;
 mod proxy;
 mod reverse;
+
+pub use control::{ControlAuthClient, MetricsSnapshot, ServerMetrics};
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -38,12 +41,16 @@ pub struct RunningServer {
     pub plain_ws_addr: Option<SocketAddr>,
     pub cert_resolver: Option<Arc<HotReloadCertResolver>>,
     pub registry: Arc<PortRegistry>,
+    pub metrics: Arc<ServerMetrics>,
+    control_auth: Option<Arc<ControlAuthClient>>,
     policy: HotSwap<ReloadablePolicy>,
     dialer: Arc<DirectDialer>,
     shutdown_tx: watch::Sender<bool>,
     accept_threads: Vec<std::thread::JoinHandle<()>>,
     bg_tasks: Vec<JoinHandle<()>>,
     conn_tasks: Arc<Mutex<JoinSet<()>>>,
+    #[cfg(feature = "plugins")]
+    plugin_runtime: Option<crate::plugins::PluginRuntime>,
 }
 
 impl RunningServer {
@@ -71,6 +78,10 @@ impl RunningServer {
         let evicted_ports = self.registry.replace_all_acls(new_acls);
         let _prev = self.policy.store(Arc::new(new_policy));
         self.dialer.dns().clear();
+        if let Some(ref auth_client) = self.control_auth {
+            auth_client.clear_cache();
+        }
+        self.metrics.inc_reload();
 
         tracing::info!(
             users = user_count,
@@ -104,6 +115,10 @@ impl RunningServer {
         })
         .await;
         set.shutdown().await;
+        #[cfg(feature = "plugins")]
+        if let Some(rt) = self.plugin_runtime {
+            rt.shutdown().await;
+        }
     }
 
     pub async fn shutdown_and_wait(self) {
@@ -147,6 +162,8 @@ pub(crate) struct ServerState {
     pub(crate) sniff_cfg: SniffConfig,
     pub(crate) ws_enabled: bool,
     pub(crate) ws_cfg: WsServerConfig,
+    pub(crate) control_auth: Option<Arc<ControlAuthClient>>,
+    pub(crate) metrics: Arc<ServerMetrics>,
     pub(crate) next_session_id: AtomicU64,
     pub(crate) shutdown_rx: watch::Receiver<bool>,
 }
@@ -248,6 +265,29 @@ pub async fn start_server(
         auto_pong: true,
     };
 
+    let metrics = Arc::new(ServerMetrics::new());
+
+    #[cfg(feature = "plugins")]
+    let plugin_runtime = if !cfg.plugins.enabled.is_empty() {
+        Some(crate::plugins::PluginRuntime::bootstrap(&cfg.plugins).await?)
+    } else {
+        None
+    };
+
+    #[cfg(feature = "plugins")]
+    let control_auth: Option<Arc<ControlAuthClient>> = plugin_runtime
+        .as_ref()
+        .and_then(|rt| rt.control_auth_sock())
+        .map(|p| Arc::new(ControlAuthClient::new(p.to_path_buf())));
+    #[cfg(not(feature = "plugins"))]
+    let control_auth: Option<Arc<ControlAuthClient>> = None;
+
+    #[cfg(all(feature = "plugins", unix))]
+    let control_metrics_sock: Option<PathBuf> = plugin_runtime
+        .as_ref()
+        .and_then(|rt| rt.control_metrics_sock())
+        .map(Path::to_path_buf);
+
     let state = Arc::new(ServerState {
         policy: policy.clone(),
         dialer: Arc::clone(&dialer),
@@ -291,12 +331,27 @@ pub async fn start_server(
         },
         ws_enabled: cfg.websocket.enabled,
         ws_cfg,
+        control_auth: control_auth.clone(),
+        metrics: Arc::clone(&metrics),
         next_session_id: AtomicU64::new(1),
         shutdown_rx: shutdown_rx.clone(),
     });
 
     let mut accept_threads = Vec::new();
     let mut bg_tasks = Vec::new();
+    #[cfg(all(feature = "plugins", unix))]
+    if let Some(metrics_sock) = control_metrics_sock {
+        tracing::info!(
+            sock = %metrics_sock.display(),
+            "spawning control-metrics UDS pusher"
+        );
+        bg_tasks.push(control::spawn_metrics_pusher(
+            metrics_sock,
+            Arc::clone(&metrics),
+            Arc::clone(&registry),
+            shutdown_rx.clone(),
+        ));
+    }
     let conn_tasks = Arc::new(Mutex::new(JoinSet::new()));
     let mut tls_addr = None;
     let mut plain_ws_addr = None;
@@ -443,7 +498,12 @@ pub async fn start_server(
     #[cfg(all(feature = "plugins", unix))]
     for ip_cfg in &cfg.plugins.inbound_plugins {
         let sock_path = std::path::PathBuf::from(ip_cfg.sock_path.trim());
-        let listener = plugin_host::uds::bind_plugin_socket(&sock_path)?;
+        let host_binds = plugin_host::PluginRole::InboundTransport.host_binds_socket();
+        let listener = if host_binds {
+            plugin_host::uds::bind_plugin_socket(&sock_path)?
+        } else {
+            return Err("inbound plugin role must be host-bound".into());
+        };
         let is_tls_raw = ip_cfg.payload_mode == "tls-raw";
         let acceptor_opt = tls_acceptor_for_plugins.clone();
         if is_tls_raw && acceptor_opt.is_none() {
@@ -540,7 +600,9 @@ pub async fn start_server(
             if let Some(sup) = supervisor {
                 sup.shutdown().await;
             }
-            let _ = std::fs::remove_file(&sock_cleanup);
+            if host_binds {
+                let _ = std::fs::remove_file(&sock_cleanup);
+            }
         }));
     }
 
@@ -552,12 +614,16 @@ pub async fn start_server(
         plain_ws_addr,
         cert_resolver,
         registry,
+        metrics,
+        control_auth,
         policy,
         dialer,
         shutdown_tx,
         accept_threads,
         bg_tasks,
         conn_tasks,
+        #[cfg(feature = "plugins")]
+        plugin_runtime,
     })
 }
 

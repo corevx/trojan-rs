@@ -35,14 +35,17 @@ pub(crate) async fn handle_connect<S>(
     };
     let _ = upstream.set_nodelay(true);
     let (ur, uw) = upstream.into_split();
-    let _ = relay_stream_and_split(
+    if let Ok((tx, rx)) = relay_stream_and_split(
         stream,
         ur,
         uw,
         state.timeouts.connect_idle,
         state.shutdown_rx.clone(),
     )
-    .await;
+    .await
+    {
+        state.metrics.add_bytes(tx, rx);
+    }
 }
 
 pub(crate) async fn handle_udp_associate<S>(
@@ -280,7 +283,7 @@ pub(crate) async fn handle_mux_session<S>(
                         let _ = upstream.set_nodelay(true);
                         let (sr, sw) = s.into_split();
                         let (ur, uw) = upstream.into_split();
-                        let _ = relay_split_bidirectional(
+                        if let Ok((tx, rx)) = relay_split_bidirectional(
                             sr,
                             sw,
                             ur,
@@ -288,7 +291,10 @@ pub(crate) async fn handle_mux_session<S>(
                             st.timeouts.mux_idle,
                             st.shutdown_rx.clone(),
                         )
-                        .await;
+                        .await
+                        {
+                            st.metrics.add_bytes(tx, rx);
+                        }
                     }
                 }
                 Command::UdpAssociate => {

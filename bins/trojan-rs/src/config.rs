@@ -499,6 +499,9 @@ pub struct PluginsConfig {
     /// Server-side `inbound-transport` UDS bridge entries.
     #[serde(alias = "inbound-plugins")]
     pub inbound_plugins: Vec<InboundPluginConfig>,
+    /// Per-plugin JSON configuration delivered over the plugin's `stdin` lifelink pipe.
+    #[serde(default, alias = "plugin-configs")]
+    pub plugin_configs: HashMap<String, serde_json::Value>,
 }
 
 impl Default for PluginsConfig {
@@ -516,6 +519,7 @@ impl Default for PluginsConfig {
             local_inbound_sock: None,
             outbound_plugin_sock: None,
             inbound_plugins: Vec::new(),
+            plugin_configs: HashMap::new(),
         }
     }
 }
@@ -1279,5 +1283,50 @@ mysql:
         ws_srv.websocket.plain_port = 27101;
         ws_srv.websocket.path = "no-leading-slash".to_string();
         assert!(ws_srv.validate().is_err());
+    }
+
+    #[test]
+    fn parse_plugins_config_with_plugin_configs_map() {
+        let yaml = r#"
+run-type: server
+local-addr: 127.0.0.1
+local-port: 443
+password:
+  - pw1
+ssl:
+  cert: c.pem
+  key: k.pem
+plugins:
+  enabled:
+    - plugin-auth-http
+    - plugin-metrics
+  auto-fetch: false
+  plugin-configs:
+    plugin-auth-http:
+      webhook_url: "https://auth.example.com/check"
+      cache_ttl_secs: 45
+    plugin-metrics:
+      listen: "127.0.0.1:9090"
+"#;
+        let cfg = AppConfig::from_yaml_str(yaml).unwrap_or_else(|e| panic!("parse failed: {e}"));
+        assert_eq!(cfg.plugins.enabled, vec!["plugin-auth-http", "plugin-metrics"]);
+        assert!(!cfg.plugins.auto_fetch);
+        assert_eq!(cfg.plugins.plugin_configs.len(), 2);
+        let auth_cfg = cfg.plugins.plugin_configs.get("plugin-auth-http");
+        assert!(auth_cfg.is_some());
+        assert_eq!(
+            auth_cfg
+                .and_then(|v| v.get("cache_ttl_secs"))
+                .and_then(serde_json::Value::as_u64),
+            Some(45)
+        );
+        let metrics_cfg = cfg.plugins.plugin_configs.get("plugin-metrics");
+        assert_eq!(
+            metrics_cfg
+                .and_then(|v| v.get("listen"))
+                .and_then(serde_json::Value::as_str),
+            Some("127.0.0.1:9090")
+        );
+        assert!(cfg.validate().is_ok());
     }
 }
