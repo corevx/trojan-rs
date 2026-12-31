@@ -76,11 +76,13 @@ struct StreamRxState {
     bufs: VecDeque<Bytes>,
     buffered_bytes: usize,
     total_received: u64,
+    total_read: u64,
     max_advertised_end: u64,
     current_window: usize,
     last_upd_at: Option<Instant>,
     remote_fin: bool,
     local_dropped: bool,
+    stalled_reset: bool,
     read_waker: Option<Waker>,
     drain_notify: Arc<Notify>,
     num_read: u32,
@@ -93,11 +95,13 @@ impl StreamRxState {
             bufs: VecDeque::new(),
             buffered_bytes: 0,
             total_received: 0,
+            total_read: 0,
             max_advertised_end: INITIAL_PEER_WINDOW as u64,
             current_window: 0,
             last_upd_at: None,
             remote_fin: false,
             local_dropped: false,
+            stalled_reset: false,
             read_waker: None,
             drain_notify: Arc::new(Notify::new()),
             num_read: 0,
@@ -857,6 +861,11 @@ impl Session {
             }
             let sid = allocate_sid(inner)?;
             let entry = Arc::new(StreamEntry::new(sid));
+            if let Ok(mut rx) = entry.rx.lock()
+                && rx.current_window == 0
+            {
+                rx.current_window = inner.config.max_stream_buffer;
+            }
             // Register before sending SYN so an immediate reply is never dropped.
             streams.active.insert(sid, Arc::clone(&entry));
             (sid, entry)
@@ -993,6 +1002,13 @@ impl AsyncRead for StreamReadHalf {
                 return Poll::Ready(Err(io::Error::other("smux stream lock poisoned")));
             };
 
+            if rx.stalled_reset {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "smux v1 stream receive buffer stalled and reset",
+                )));
+            }
+
             while buf.remaining() > 0 {
                 let (take, front_empty) = {
                     let Some(front) = rx.bufs.front_mut() else {
@@ -1019,9 +1035,10 @@ impl AsyncRead for StreamReadHalf {
                     if rx.current_window == 0 {
                         rx.current_window = base;
                     }
-                    let first_read = rx.num_read == 0;
+                    let first_read = rx.total_read == 0;
+                    rx.total_read = rx.total_read.saturating_add(consumed as u64);
+                    rx.num_read = rx.total_read as u32;
                     let c_u32 = u32::try_from(consumed).unwrap_or(u32::MAX);
-                    rx.num_read = rx.num_read.wrapping_add(c_u32);
                     rx.incr = rx.incr.saturating_add(c_u32);
                     // Send cmdUPD at 1/4 window drained so the sender receives credit
                     // while data is still in flight (avoids stop-and-wait bubbles).
@@ -1043,12 +1060,18 @@ impl AsyncRead for StreamReadHalf {
                                 rx.current_window =
                                     rx.current_window.saturating_mul(2).min(autotune_cap);
                             }
+                        } else if !first_read
+                            && !hot_by_rate
+                            && !hot_by_backlog
+                            && rx.current_window > base
+                        {
+                            rx.current_window = (rx.current_window / 2).max(base);
                         }
                         rx.last_upd_at = Some(now);
                         rx.incr = 0;
                         let window = u32::try_from(rx.current_window)
                             .unwrap_or(INITIAL_PEER_WINDOW as u32);
-                        let end = u64::from(rx.num_read).saturating_add(u64::from(window));
+                        let end = rx.total_read.saturating_add(u64::from(window));
                         rx.max_advertised_end = rx.max_advertised_end.max(end);
                         send_upd = Some((rx.num_read, window));
                     }
@@ -1416,6 +1439,7 @@ fn try_push_psh(inner: &SessionInner, entry: &Arc<StreamEntry>, data: &Bytes) ->
 
 fn drop_stalled_v1_stream(inner: &SessionInner, entry: &Arc<StreamEntry>) {
     let drained = if let Ok(mut rx) = entry.rx.lock() {
+        rx.stalled_reset = true;
         rx.local_dropped = true;
         let bytes = rx.buffered_bytes;
         rx.bufs.clear();
@@ -1428,6 +1452,7 @@ fn drop_stalled_v1_stream(inner: &SessionInner, entry: &Arc<StreamEntry>) {
     } else {
         0
     };
+    let _ = inner.detach_stream(entry.sid);
     inner.return_session_tokens(drained);
     let _ = inner.enqueue_reject_fin(entry.sid);
 }
@@ -1468,6 +1493,11 @@ fn process_complete_frame(
                     return Ok(None);
                 }
                 let entry = Arc::new(StreamEntry::new(hdr.sid));
+                if let Ok(mut rx) = entry.rx.lock()
+                    && rx.current_window == 0
+                {
+                    rx.current_window = inner.config.max_stream_buffer;
+                }
                 g.active.insert(hdr.sid, Arc::clone(&entry));
                 Ok(Some(entry))
             });
@@ -2365,8 +2395,9 @@ mod tests {
         assert!(peer2.write_all(b"hello").await.is_ok());
         assert!(peer2.flush().await.is_ok());
 
-        // Accept stalled stream 2 (do NOT read it).
-        let _stalled = accept_rx.recv().await;
+        // Accept stalled stream 2 (do NOT read it until after timeout).
+        let stalled = accept_rx.recv().await;
+        assert!(stalled.is_some());
         // Healthy stream 4 must be accepted and readable after the 80ms stall timeout.
         let healthy = tokio::time::timeout(Duration::from_secs(2), accept_rx.recv())
             .await
@@ -2382,6 +2413,15 @@ mod tests {
                     .is_ok()
             );
             assert_eq!(&buf, b"hello");
+        }
+        if let Some(entry2) = stalled {
+            let mut s2 = Stream::new(Arc::clone(&inner), entry2);
+            let mut buf = [0u8; 16];
+            let err = match s2.read(&mut buf).await {
+                Err(e) => e,
+                Ok(n) => panic!("stalled stream must return TimedOut, got Ok({n})"),
+            };
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         }
         assert!(!inner.is_closed());
 
@@ -2443,5 +2483,83 @@ mod tests {
         assert!(current_window <= 2 * 1024 * 1024);
 
         client.close().await;
+    }
+
+    #[tokio::test]
+    async fn v2_window_wraps_cleanly_across_4gib_boundary() {
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let window = 64 * 1024usize;
+        let inner = Arc::new(SessionInner {
+            role: Role::Client,
+            config: Config {
+                version: Version::V2,
+                max_stream_buffer: window,
+                max_receive_buffer: window * 2,
+                keepalive_disabled: true,
+                ..Config::default()
+            },
+            next_sid: AtomicU32::new(1),
+            go_away: AtomicBool::new(false),
+            session_active: AtomicBool::new(false),
+            session_buffered: AtomicU32::new(0),
+            rx_stream_stalled: AtomicBool::new(false),
+            v1_stream_stall_timeout: DEFAULT_V1_STREAM_STALL_TIMEOUT,
+            bucket_notify: Arc::new(Notify::new()),
+            streams: Mutex::new(SessionStreams::new()),
+            send_queue: Mutex::new(SendQueueState::new()),
+            data_frame_count: AtomicUsize::new(0),
+            ctrl_space_notify: Notify::new(),
+            closed: AtomicBool::new(false),
+            error: Mutex::new(None),
+            shutdown_tx,
+        });
+
+        let entry = Arc::new(StreamEntry::new(2));
+        let start_u32 = u32::MAX - 32 * 1024;
+        let start_u64 = u64::from(start_u32);
+        {
+            let Ok(mut rx) = entry.rx.lock() else {
+                panic!("rx lock poisoned");
+            };
+            rx.total_received = start_u64;
+            rx.total_read = start_u64;
+            rx.max_advertised_end = start_u64 + window as u64;
+            rx.current_window = window;
+            rx.num_read = start_u32;
+        }
+        let mut stream = Stream::new(Arc::clone(&inner), Arc::clone(&entry));
+
+        let chunk = Bytes::from(vec![0x5Au8; 32 * 1024]);
+        let mut read_buf = vec![0u8; 32 * 1024];
+        for _ in 0..4 {
+            let res = try_push_psh(&inner, &entry, &chunk);
+            assert!(
+                matches!(res, PushResult::Pushed),
+                "expected PushResult::Pushed across 4 GiB boundary"
+            );
+            assert!(stream.read_exact(&mut read_buf).await.is_ok());
+        }
+
+        let expected_total = start_u64 + 128 * 1024;
+        let expected_num_read = expected_total as u32;
+        let upd = match inner.send_queue.lock() {
+            Ok(sq) => sq.upd_pending.get(&2).copied(),
+            Err(e) => panic!("send_queue lock poisoned: {e}"),
+        };
+        let Some(upd) = upd else {
+            panic!("expected cmdUPD queued");
+        };
+        assert_eq!(upd.consumed, expected_num_read);
+        let (total_read, max_advertised_end, num_read) = match entry.rx.lock() {
+            Ok(rx) => (rx.total_read, rx.max_advertised_end, rx.num_read),
+            Err(e) => panic!("rx lock poisoned: {e}"),
+        };
+        assert_eq!(total_read, expected_total);
+        assert_eq!(num_read, expected_num_read);
+        assert!(
+            max_advertised_end >= expected_total + window as u64,
+            "max_advertised_end {max_advertised_end} must advance past 4 GiB"
+        );
+        assert!(!inner.is_closed());
     }
 }
