@@ -15,8 +15,8 @@
 
 | 阶段 | 名称 | 状态 | 核心产物 |
 |---|---|---|---|
-| **Phase 1** | 微内核解耦与零中断热重载 | **已完成并通过独立复核（83 passed / 0 warnings）** | `crates/trojan-core`、`ServerState` 拆分、`SIGHUP` 热重载、`e2e_rust.rs` 热重载测试 |
-| **Phase 2** | 外置插件宿主与 GitHub Releases 分发 | 待启动 | `crates/plugin-host`、SIP003-Next UDS 桥接、Ed25519 验签、`trojan-rs plugin sync`（按需 + 全量） |
+| **Phase 1** | 微内核解耦与零中断热重载 | **已完成并提交（`9569341`，83 passed / 0 warnings）** | `crates/trojan-core`、`ServerState` 拆分、`SIGHUP` 热重载、`e2e_rust.rs` 热重载测试 |
+| **Phase 2** | 外置插件宿主与 GitHub Releases 分发 | **进行中（2.1 `crates/plugin-host` 核心模块已落盘，91 passed / 0 warnings）** | `crates/plugin-host`、SIP003-Next UDS 桥接、Ed25519 验签、`trojan-rs plugin sync`（按需 + 全量） |
 | **Phase 3** | 首批官方外置插件生态 | 待启动 | `plugin-socks5`、`plugin-utls`、`plugin-shadowtls`、`plugin-httpupgrade` 及 GitHub Releases 自动化发版清单 |
 | **Phase 4** | 正向 Mux v2/UDP 与控制面可观测性 | 待启动 | 正向 Mux `smux v2` + UDP 子流、`plugin-metrics`、`plugin-auth-http` |
 
@@ -60,23 +60,23 @@
 
 ### 2.1 新增 `crates/plugin-host`（`feature = "plugins"` 可选编译）
 
-- [ ] **清单与验签模块（`manifest.rs` + `verify.rs`）**
+- [x] **清单与验签模块（`manifest.rs` + `verify.rs`，已落盘并通过单测）**
   - 定义 `PluginManifest` 结构：插件名称、版本号、单调递增的 `manifest_epoch`（或 `generated_at`）、兼容的最小内核版本（SemVer 字符串校验）、资产文件名、SHA-256 校验和、支持平台（严格对齐 `.github/workflows/release.yml` Rust target triple：`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`x86_64-unknown-linux-gnu`、`x86_64-apple-darwin`、`aarch64-apple-darwin`、`x86_64-pc-windows-msvc`）。
   - **供应链解耦与单文件裸二进制分发**：官方插件采用独立 Release Tag 命名空间（如 `plugins-v*` 或独立插件仓库），避免 Go 插件迭代倒逼 Rust 微内核重发版；插件 Release 资产直接发布**单文件裸二进制**（如 `plugin-utls-v1.0.0-x86_64-unknown-linux-musl`）而非 `.tar.gz`/`.zip`，从而免引入 `flate2`/`tar`/`zip` 解压依赖并彻底根除 Zip-Slip 目录穿越攻击面。
   - **Ed25519 验签选型**：锁定纯 Rust `ed25519-dalek`（零 C/BoringSSL/`ring` 依赖，同时兼容默认 `aws-lc-rs` 与可选 `tls-ring` 构建图，满足 `deny.toml` 禁用 `ring` 规则）；对 `manifest.json.sig` 执行强制验签，失败直接中止。
   - **防降级/重放攻击（Anti-Rollback）**：本地 `manifest.lock.json` 记录已接受的最高 `manifest_epoch`；拉取远程清单时即使签名合法，若 `manifest_epoch` 低于本地记录则默认拒绝（仅显式传入 `--allow-downgrade` 时允许回退）。
   - **公钥固定与轮换策略**：内置 `key_id` + 主/备 Ed25519 公钥列表以支持平滑密钥轮换，并允许通过配置显式覆盖（自建镜像/内网签名场景）；明确 `manifest.json` 面向插件宿主机器解析与验签，`SHA256SUMS.txt` 仍保留在 `.github/workflows/release.yml` 供人工/传统脚本校验，两者互补不互相替代。
-- [ ] **GitHub Releases 下载器与双模式同步（`fetcher.rs`）**
+- [x] **GitHub Releases 下载器与双模式同步（`fetcher.rs`，已落盘；采用 `ureq 3` `rustls-no-provider` + `rustls-webpki-roots`，零 `ring`/`gzip`/`cookies` 泄露）**
   - **HTTPS 下载器选型（稳定安全性与体积实测优先）**：限定在 `feature = "plugins"` 内，优先选用成熟且自带 `HTTPS_PROXY`/重定向防循环/敏感头剥离/chunked 编码支持的纯 Rust 轻量客户端（对比 `ureq` 精简 feature 与 `reqwest` 关闭默认特性仅开 `http1` + 复用现有 `rustls` Provider、不启 `http2`/`cookies`），避免手写 HTTP 解析器带来边界缺陷与维护成本；禁止引入 OpenSSL / `native-tls`，最终以 Phase 2 实测 `musl` 产物增量（目标整体 `< 7.5 MiB`）与 `deny.toml` 检查结果定案。
   - **免 API 限流静态地址**：默认拼接 GitHub Releases 静态重定向下载路径（`releases/latest/download/manifest.json` 或 `releases/download/<tag>/...`），不调用 `api.github.com` JSON 接口，规避未认证 IP 每小时 60 次的速率限制；同时支持自定义镜像源 URL。
   - **按需模式（Lazy Fetch）**：启动 `trojan-rs` 时仅拉取配置 `plugins.enabled` 中声明且本地缓存未命中的插件。
   - **全量打包模式（One-Shot Sync）**：通过 CLI 命令一次性下载清单中声明的全部官方能力插件到本地缓存目录，适用于离线/内网/批量部署场景。
   - 下载过程流式校验 SHA-256，校验通过后通过临时文件原子 `rename` 落盘，Unix 下设置 `0755` 权限。
-- [ ] **本地不可变缓存布局与跨进程并发锁（`cache.rs`）**
+- [x] **本地不可变缓存布局与跨进程并发锁（`cache.rs`，已落盘并通过单测）**
   - 目录结构：`<cache-dir>/<name>/<version>/<target-triple>/plugin.bin` 与 `manifest.lock.json`。
   - **跨进程排他锁**：执行 `auto-fetch` 或 `plugin sync` 时对 `<cache-dir>/.sync.lock` 加跨进程文件排他锁，防止同机多实例并发拉取踩踏同一缓存目录。
   - 命中缓存时先做本地 SHA-256 核验，无网络环境下秒级冷启动。
-- [ ] **SIP003-Next 进程间桥接与子进程 Supervisor（`uds.rs` + `supervisor.rs`）**
+- [x] **SIP003-Next 进程间桥接与子进程 Supervisor（`uds.rs` + `supervisor.rs`，已落盘；`#[cfg(unix)]` 实现 + 非 Unix 桩 + `stdin` 生命线管道 EOF 自毁 + `ConnMeta` TLV 实测通过）**
   - **平台作用域**：`tokio::net::UnixListener`/`UnixStream` 与 `0600`/`0755` 权限设置严格限定在 `#[cfg(unix)]`；Windows（`x86_64-pc-windows-msvc`）暂不启用 UDS 插件宿主（或作为后续独立任务补充 Named Pipe / 回环 TCP + 随机 token 方案），避免在跨平台构建时引入编译错误或静默失效。
   - **运行时 UDS 目录权限与 `noexec` 诊断**：非 root 容器用户（`USER trojan`）无权写 `/run/trojan-rs`；默认 UDS 目录按 `$XDG_RUNTIME_DIR/trojan-rs` → `/var/lib/trojan-rs/run` → 可配置的 `plugins.runtime-dir` 解析，并强制校验目录 `0700` 与当前 UID 属主。拉起 `plugin.bin` 遇到 `EACCES` 时，显式检测并输出 `<cache-dir>` 是否位于 `noexec` 挂载分区的诊断提示。
   - `bins/trojan-rs/Cargo.toml` 在 `feature = "plugins"` 下按需开启 `tokio` `"process"`（及必要文件 IO feature）用于拉起与回收子进程。

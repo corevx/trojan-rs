@@ -20,6 +20,7 @@ from pathlib import Path
 WORKSPACE_MEMBERS = (
     "trojan-proto",
     "trojan-core",
+    "plugin-host",
     "ws-lite",
     "smux-shaped",
     "transport-tls",

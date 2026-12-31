@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/trojan-proto",
     "crates/trojan-core",
+    "crates/plugin-host",
     "crates/ws-lite",
     "crates/smux-shaped",
     "crates/transport-tls",
@@ -27,6 +28,7 @@ indexing_slicing = "deny"
 # Internal crates
 trojan-proto = { path = "crates/trojan-proto" }
 trojan-core = { path = "crates/trojan-core" }
+plugin-host = { path = "crates/plugin-host" }
 ws-lite = { path = "crates/ws-lite" }
 smux-shaped = { path = "crates/smux-shaped" }
 transport-tls = { path = "crates/transport-tls" }
@@ -70,6 +72,10 @@ clap = { version = "4", features = ["derive"] }
 
 # Testing
 tempfile = "3"
+
+# Plugin host (pure Rust, zero ring/OpenSSL leak)
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "fast", "zeroize"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [profile.release]
 lto = "fat"
