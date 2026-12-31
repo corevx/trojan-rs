@@ -180,5 +180,6 @@
   - 默认 + `--features plugins`（`aws-lc-rs` + `plugins`）
   - `--no-default-features --features tls-ring`（`ring`，无 `plugins`）
   - `--no-default-features --features tls-ring,plugins`（`ring` + `plugins`）
-- [ ] `docker build -t trojan-rs:v3-check .` 与 `docker build --build-arg CARGO_FEATURES="--features plugins" -t trojan-rs:v3-plugins-check .` 容器构建（本机 Docker daemon 未启动，待 CI/Linux 环境执行）。
-- [ ] Linux `musl` 静态产物大小核验：无 `plugins` `< 6.8 MiB`，含 `plugins` `< 7.5 MiB`。
+- [x] `docker build -t trojan-rs:v3-check .` 与 `docker build --build-arg CARGO_FEATURES="--features plugins" -t trojan-rs:v3-plugins-check .` 容器构建双双通过（OrbStack `29.8.2 aarch64`）。
+- [x] Linux `aarch64` release 容器产物实测（glibc `bookworm-slim`）：无 `plugins` **`5,709,816 B`（5.45 MiB `< 6.8 MiB`）**，含 `plugins` **`7,152,032 B`（6.82 MiB `< 7.5 MiB`）**；`scripts/docker-interop-test.sh`（`trojan-rs:v3-plugins-check` ↔ `trojan-go:v1.5.1-test`）A1–A7 + B1–B2 全通（14s）。
+- [ ] 待 CI 执行项：静态 `musl`（`x86_64` / `aarch64`）产物体积核验、`cargo deny check bans`（本机未装 `cargo-deny`，已用 `cargo tree --edges normal` 确认 4 组合均无 `openssl`/`openssl-sys` 且无 `ring`/`aws-lc-sys` 共存）与 `scripts/full-compat-test.sh`（`M1-M5`，需 `COMPAT_HELPER` 与 Linux `ss`）。
