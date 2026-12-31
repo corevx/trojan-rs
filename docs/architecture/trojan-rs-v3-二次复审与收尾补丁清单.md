@@ -180,10 +180,10 @@
 
 ## 四、一次性收尾执行 Checklist（全部完成后即可生成正式签名密钥打 V3 Tag）
 
-- [ ] **[NEW-0]** 修复 `crates/smux-shaped/src/session.rs` V2 `total_read: u64` 窗口水位计算（根除 `4 GiB` `u32` 回绕断流）与空闲窗口回落，补充跨 `4 GiB` 边界单测。
-- [ ] **[NEW-1]** 修复 `bins/trojan-rs/src/server/control.rs` 与 `plugins/plugin-auth-http/src/main.rs` Singleflight 锁内 `notified_owned().enable()` 注册 + `InflightGuard` `Drop` 清理 + Follower 超时兜底。
-- [ ] **[NEW-2]** 修复 `bins/trojan-rs/src/config.rs` `AppConfig::validate` 对 `plugins.enabled` 中 `"plugin-socks5"` 与 `"plugin-auth-http"` 的识别并补充配置单测。
-- [ ] **[NEW-3]** 修复 `crates/smux-shaped/src/session.rs` V1 `drop_stalled_v1_stream` 的 `stalled_reset` 错误传递与 `detach_stream`，补充慢读者 `ErrorKind::TimedOut` 断言。
-- [ ] **[NEW-4]** 修复 `bins/trojan-rs/src/server/control.rs` `AuthCacheState` 跨 TTL 重复入队内存泄漏并补充千次过期循环单测。
-- [ ] **[NEW-5]** 修复 `scripts/deploy-remote.sh` 断连后等待 `${REMOTE_STAGE}` 收口轮询逻辑并新增 `--use-image-user` 选项。
-- [ ] **[NEW-6]** 在 `bins/trojan-rs/tests/plugin_e2e.rs` 新增声明式 `plugins.enabled` 端到端测试，清理 `scripts/__pycache__`，同步勾选前序评审文档 Checklist，复跑 4 特性矩阵 `cargo test` + `cargo clippy -- -D warnings` 全绿。
+- [x] **[NEW-0]** 修复 `crates/smux-shaped/src/session.rs` V2 `total_read: u64` 窗口水位计算（根除 `4 GiB` `u32` 回绕断流）与空闲窗口回落，补充跨 `4 GiB` 边界单测。
+- [x] **[NEW-1]** 修复 `bins/trojan-rs/src/server/control.rs` 与 `plugins/plugin-auth-http/src/main.rs` Singleflight 锁内 `notified_owned().enable()` 注册 + `InflightGuard` `Drop` 清理 + Follower 超时兜底。
+- [x] **[NEW-2]** 修复 `bins/trojan-rs/src/config.rs` `AppConfig::validate` 对 `plugins.enabled` 中 `"plugin-socks5"` 与 `"plugin-auth-http"` 的识别并补充配置单测。
+- [x] **[NEW-3]** 修复 `crates/smux-shaped/src/session.rs` V1 `drop_stalled_v1_stream` 的 `stalled_reset` 错误传递与 `detach_stream`，补充慢读者 `ErrorKind::TimedOut` 断言。
+- [x] **[NEW-4]** 修复 `bins/trojan-rs/src/server/control.rs` `AuthCacheState` 跨 TTL 重复入队内存泄漏并补充千次过期循环单测。
+- [x] **[NEW-5]** 修复 `scripts/deploy-remote.sh` 断连后等待 `${REMOTE_STAGE}` 收口轮询逻辑并新增 `--use-image-user` 选项。
+- [x] **[NEW-6]** 在 `bins/trojan-rs/tests/plugin_e2e.rs` 新增声明式 `plugins.enabled` 端到端测试，清理 `scripts/__pycache__`，同步勾选前序评审文档 Checklist，复跑 4 特性矩阵 `cargo test` + `cargo clippy -- -D warnings` 全绿。
