@@ -7,6 +7,7 @@ pub mod hot;
 pub mod runtime;
 pub mod stream;
 pub mod transport;
+pub mod uds_meta;
 
 pub use dialer::{DEFAULT_CONNECT_TIMEOUT, DirectDialer, OutboundDialer};
 pub use dns::{
@@ -17,3 +18,7 @@ pub use hot::HotSwap;
 pub use runtime::ReloadablePolicy;
 pub use stream::{BoxedStream, DynStream};
 pub use transport::ClientTransportStack;
+pub use uds_meta::{
+    CONN_META_MAGIC, CONN_META_VERSION, ConnMeta, MAX_HOST_LEN, MAX_SNI_LEN,
+    OUTBOUND_DIAL_META_MAGIC, OUTBOUND_DIAL_META_VERSION, OutboundDialMeta,
+};

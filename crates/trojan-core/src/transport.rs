@@ -1,16 +1,24 @@
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use transport_tls::TlsClientConnector;
 use ws_lite::{ClientConfig as WsClientConfig, connect as ws_connect};
 
 use crate::stream::BoxedStream;
+#[cfg(unix)]
+use crate::uds_meta::OutboundDialMeta;
+
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Composable client-side underlay transport pipeline.
 ///
 /// Replaces ad-hoc `(Option<Tls>, Option<Ws>)` branching and provides a clean
-/// extension point for future Phase 2 UDS plugin transports (e.g. `plugin-utls`,
+/// extension point for UDS plugin transports (e.g. `plugin-utls`,
 /// `plugin-shadowtls`) without modifying Trojan protocol logic.
 #[derive(Clone)]
 pub enum ClientTransportStack {
@@ -31,6 +39,15 @@ pub enum ClientTransportStack {
         ws: Arc<WsClientConfig>,
         handshake_timeout: Duration,
     },
+    /// Outbound transport plugin reached over a Unix Domain Socket with [`OutboundDialMeta`].
+    #[cfg(unix)]
+    PluginUds {
+        sock_path: PathBuf,
+        remote_host: String,
+        remote_port: u16,
+        sni: String,
+        handshake_timeout: Duration,
+    },
 }
 
 impl ClientTransportStack {
@@ -41,7 +58,7 @@ impl ClientTransportStack {
         handshake_timeout: Duration,
     ) -> Self {
         let timeout = if handshake_timeout.is_zero() {
-            Duration::from_secs(15)
+            DEFAULT_HANDSHAKE_TIMEOUT
         } else {
             handshake_timeout
         };
@@ -57,6 +74,46 @@ impl ClientTransportStack {
                 handshake_timeout: timeout,
             },
             (None, None) => Self::PlainTcp,
+        }
+    }
+
+    /// Establishes an underlay connection to `remote_addr` (ignored for [`Self::PluginUds`],
+    /// which dials `sock_path` and sends [`OutboundDialMeta`]).
+    pub async fn connect(&self, remote_addr: &str) -> Result<BoxedStream, String> {
+        match self {
+            #[cfg(unix)]
+            Self::PluginUds {
+                sock_path,
+                remote_host,
+                remote_port,
+                sni,
+                handshake_timeout,
+            } => {
+                let timeout = if handshake_timeout.is_zero() {
+                    DEFAULT_HANDSHAKE_TIMEOUT
+                } else {
+                    *handshake_timeout
+                };
+                let meta = OutboundDialMeta::new(remote_host.clone(), *remote_port, sni.clone());
+                let stream = tokio::time::timeout(timeout, async {
+                    let mut uds = UnixStream::connect(sock_path)
+                        .await
+                        .map_err(|e| format!("plugin uds connect failed: {e}"))?;
+                    meta.write_to(&mut uds)
+                        .await
+                        .map_err(|e| format!("plugin uds dial meta write failed: {e}"))?;
+                    Ok::<_, String>(uds)
+                })
+                .await
+                .map_err(|_| "plugin uds handshake timeout".to_owned())??;
+                Ok(BoxedStream::new(stream))
+            }
+            _ => {
+                let tcp = TcpStream::connect(remote_addr)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.wrap(tcp).await
+            }
         }
     }
 
@@ -90,6 +147,10 @@ impl ClientTransportStack {
                         .map_err(|_| "wss handshake timeout".to_owned())?
                         .map_err(|e| e.to_string())?;
                 Ok(BoxedStream::new(ws_stream))
+            }
+            #[cfg(unix)]
+            Self::PluginUds { .. } => {
+                Err("PluginUds transport does not wrap a TcpStream; use connect()".to_owned())
             }
         }
     }
