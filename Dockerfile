@@ -50,7 +50,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /src/target/release/trojan-rs /usr/local/bin/trojan-rs
 
-RUN mkdir -p /etc/trojan-rs && chown -R root:trojan /etc/trojan-rs && chmod 0750 /etc/trojan-rs
+RUN mkdir -p /etc/trojan-rs /var/lib/trojan-rs/plugins /var/lib/trojan-rs/run \
+    && chown -R root:trojan /etc/trojan-rs \
+    && chmod 0750 /etc/trojan-rs \
+    && chown -R trojan:trojan /var/lib/trojan-rs \
+    && chmod 0700 /var/lib/trojan-rs/plugins /var/lib/trojan-rs/run
 
 USER trojan
 WORKDIR /etc/trojan-rs

@@ -27,13 +27,15 @@ use crate::util::wait_shutdown;
 const PLAIN_HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) async fn handle_tls_conn(
-    stream: TcpStream,
+pub(crate) async fn handle_tls_conn<S>(
+    stream: S,
     peer: SocketAddr,
     acceptor: TlsAcceptor,
     permit: OwnedSemaphorePermit,
     state: Arc<ServerState>,
-) {
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let deadline = Instant::now() + state.timeouts.handshake;
     let mut shut_rx = state.shutdown_rx.clone();
 
@@ -172,7 +174,7 @@ pub(crate) async fn handle_plain_ws_conn(
     }
 }
 
-async fn handle_trojan_transport<S>(
+pub(crate) async fn handle_trojan_transport<S>(
     mut stream: RewindStream<S>,
     peer: SocketAddr,
     permit: OwnedSemaphorePermit,

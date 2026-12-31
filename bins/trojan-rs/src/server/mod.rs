@@ -301,6 +301,7 @@ pub async fn start_server(
     let mut tls_addr = None;
     let mut plain_ws_addr = None;
     let mut cert_resolver = None;
+    let mut tls_acceptor_for_plugins: Option<tokio_rustls::TlsAcceptor> = None;
 
     let primary_addr = cfg.listen_addr()?;
     let primary_is_plain_ws = cfg.websocket.plain && cfg.websocket.plain_port == 0;
@@ -367,6 +368,7 @@ pub async fn start_server(
         cert_resolver = Some(resolver);
 
         let acceptor = TlsAcceptor::from(tls_cfg);
+        tls_acceptor_for_plugins = Some(acceptor.clone());
         let listener = bind_high_backlog_listener(primary_addr)?;
         let bound = listener.local_addr()?;
         tls_addr = Some(bound);
@@ -437,6 +439,113 @@ pub async fn start_server(
             )?);
         }
     }
+
+    #[cfg(all(feature = "plugins", unix))]
+    for ip_cfg in &cfg.plugins.inbound_plugins {
+        let sock_path = std::path::PathBuf::from(ip_cfg.sock_path.trim());
+        let listener = plugin_host::uds::bind_plugin_socket(&sock_path)?;
+        let is_tls_raw = ip_cfg.payload_mode == "tls-raw";
+        let acceptor_opt = tls_acceptor_for_plugins.clone();
+        if is_tls_raw && acceptor_opt.is_none() {
+            return Err(format!(
+                "inbound plugin '{}' specifies payload_mode='tls-raw' but TLS acceptor is not configured",
+                ip_cfg.name
+            )
+            .into());
+        }
+        let supervisor = if let Some(bin_str) = ip_cfg.bin_path.as_deref().filter(|s| !s.trim().is_empty()) {
+            let mut spec = plugin_host::PluginProcessSpec::new(
+                ip_cfg.name.clone(),
+                plugin_host::PluginRole::InboundTransport,
+                std::path::PathBuf::from(bin_str.trim()),
+                sock_path.clone(),
+                ip_cfg.config_json.clone().unwrap_or_else(|| "{}".to_owned()),
+            );
+            spec.payload_mode = Some(if is_tls_raw {
+                plugin_host::PayloadMode::TlsRaw
+            } else {
+                plugin_host::PayloadMode::TrojanPlain
+            });
+            Some(plugin_host::PluginSupervisor::start(spec).await?)
+        } else {
+            None
+        };
+
+        let st = Arc::clone(&state);
+        let ct = Arc::clone(&conn_tasks);
+        let mut shut = shutdown_rx.clone();
+        let sock_cleanup = sock_path.clone();
+        tracing::info!(
+            plugin = %ip_cfg.name,
+            sock = %sock_path.display(),
+            payload_mode = %ip_cfg.payload_mode,
+            "listening on SIP003-Next UDS inbound bridge"
+        );
+        bg_tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = crate::util::wait_shutdown(&mut shut) => break,
+                    accept_res = listener.accept() => {
+                        let Ok((mut unix_stream, _)) = accept_res else {
+                            break;
+                        };
+                        let Ok(permit) = Arc::clone(&st.limits.handshake_sem).try_acquire_owned() else {
+                            continue;
+                        };
+                        let st_conn = Arc::clone(&st);
+                        let acc_conn = acceptor_opt.clone();
+                        let fut = async move {
+                            let meta = match tokio::time::timeout(
+                                st_conn.timeouts.handshake,
+                                plugin_host::ConnMeta::read_from(&mut unix_stream),
+                            )
+                            .await
+                            {
+                                Ok(Ok(m)) => m,
+                                Ok(Err(e)) => {
+                                    tracing::debug!(error = %e, "invalid UDS ConnMeta header");
+                                    return;
+                                }
+                                Err(_) => {
+                                    tracing::debug!("UDS ConnMeta read timeout");
+                                    return;
+                                }
+                            };
+                            let peer = meta.peer_addr;
+                            if is_tls_raw {
+                                if let Some(acc) = acc_conn {
+                                    handle_tls_conn(unix_stream, peer, acc, permit, st_conn).await;
+                                }
+                            } else {
+                                let deadline = tokio::time::Instant::now() + st_conn.timeouts.handshake;
+                                handshake::handle_trojan_transport(
+                                    trojan_proto::RewindStream::new(unix_stream),
+                                    peer,
+                                    permit,
+                                    deadline,
+                                    st_conn,
+                                )
+                                .await;
+                            }
+                        };
+                        if let Ok(mut set) = ct.lock() {
+                            while set.try_join_next().is_some() {}
+                            set.spawn(fut);
+                        } else {
+                            tokio::spawn(fut);
+                        }
+                    }
+                }
+            }
+            if let Some(sup) = supervisor {
+                sup.shutdown().await;
+            }
+            let _ = std::fs::remove_file(&sock_cleanup);
+        }));
+    }
+
+    #[cfg(not(all(feature = "plugins", unix)))]
+    let _ = &tls_acceptor_for_plugins;
 
     Ok(RunningServer {
         tls_addr,

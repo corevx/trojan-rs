@@ -90,6 +90,47 @@ pub async fn run_client(
     };
 
     let mut tasks = Vec::new();
+    #[cfg(all(feature = "plugins", unix))]
+    if let Some(sock_str) = cfg
+        .plugins
+        .local_inbound_sock
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let sock_path = PathBuf::from(sock_str.trim());
+        let stack = ClientTransportStack::from_parts(
+            tls_connector.clone(),
+            ws_cfg.clone(),
+            Duration::from_secs(cfg.handshake_timeout_secs.clamp(1, 15)),
+        );
+        let outbound_sock = cfg
+            .plugins
+            .outbound_plugin_sock
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| PathBuf::from(s.trim()));
+        let fwd_remote = remote_addr.clone();
+        let fwd_hash = Arc::clone(&user_hash);
+        let fwd_shut = shutdown_rx.clone();
+        let fwd_idle = (cfg.connect_idle_timeout_secs > 0)
+            .then(|| Duration::from_secs(cfg.connect_idle_timeout_secs));
+        tasks.push(tokio::spawn(async move {
+            if let Err(e) = run_local_inbound_uds_loop(
+                sock_path,
+                fwd_remote,
+                fwd_hash,
+                stack,
+                outbound_sock,
+                fwd_idle,
+                fwd_shut,
+            )
+            .await
+            {
+                tracing::error!(error = %e, "local-inbound UDS forward loop exited with error");
+            }
+        }));
+    }
+
     for fwd in cfg.reverse.forwards.clone() {
         let params = ReverseForwardParams {
             remote_addr: remote_addr.clone(),
@@ -510,4 +551,102 @@ fn jitter_duration(base: Duration, jitter: f64) -> Duration {
     let delta: f64 = 2.0 * rand::rng().random::<f64>() - 1.0;
     let scaled = base.as_secs_f64() * (1.0 + jitter * delta);
     Duration::from_secs_f64(scaled.max(0.05))
+}
+
+/// Forward-proxy UDS accept loop for `local-inbound` plugins (e.g. `plugin-socks5`).
+///
+/// Protocol on each accepted UDS stream:
+/// 1. Plugin writes Trojan tail header: `CMD(1) + ATYP(1) + ADDR + PORT(2 BE) + CRLF(2)`.
+/// 2. `trojan-rs` connects to the remote server (via `outbound_plugin_sock` if configured,
+///    otherwise `TcpStream` wrapped by `ClientTransportStack`).
+/// 3. `trojan-rs` writes the standard Trojan request header (`hash + CRLF + tail`) and
+///    relays bidirectionally.
+#[cfg(all(feature = "plugins", unix))]
+pub async fn run_local_inbound_uds_loop(
+    sock_path: PathBuf,
+    remote_addr: String,
+    user_hash: Arc<UserHash>,
+    stack: ClientTransportStack,
+    outbound_plugin_sock: Option<PathBuf>,
+    idle_timeout: Option<Duration>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let listener = plugin_host::uds::bind_plugin_socket(&sock_path)?;
+    tracing::info!(sock = %sock_path.display(), "listening on local-inbound UDS forward bridge");
+
+    loop {
+        tokio::select! {
+            _ = wait_shutdown(&mut shutdown_rx) => break,
+            accept_res = listener.accept() => {
+                let Ok((local_stream, _)) = accept_res else {
+                    break;
+                };
+                let remote = remote_addr.clone();
+                let hash = Arc::clone(&user_hash);
+                let stack_c = stack.clone();
+                let out_sock = outbound_plugin_sock.clone();
+                let shut_c = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_local_inbound_stream(
+                        local_stream,
+                        &remote,
+                        &hash,
+                        &stack_c,
+                        out_sock.as_deref(),
+                        idle_timeout,
+                        shut_c,
+                    )
+                    .await
+                    {
+                        tracing::debug!(error = %e, "local-inbound forward stream ended");
+                    }
+                });
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&sock_path);
+    Ok(())
+}
+
+#[cfg(all(feature = "plugins", unix))]
+async fn handle_local_inbound_stream(
+    mut local_stream: tokio::net::UnixStream,
+    remote_addr: &str,
+    user_hash: &UserHash,
+    stack: &ClientTransportStack,
+    outbound_plugin_sock: Option<&std::path::Path>,
+    idle_timeout: Option<Duration>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (cmd, target) = tokio::time::timeout(
+        Duration::from_secs(10),
+        trojan_proto::read_trojan_tail(&mut local_stream),
+    )
+    .await
+    .map_err(|_| "local-inbound header timeout")??;
+
+    let mut upstream: trojan_core::BoxedStream = if let Some(sock) = outbound_plugin_sock {
+        let s = tokio::time::timeout(Duration::from_secs(10), tokio::net::UnixStream::connect(sock))
+            .await
+            .map_err(|_| "outbound plugin connect timeout")??;
+        trojan_core::BoxedStream::new(s)
+    } else {
+        let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(remote_addr))
+            .await
+            .map_err(|_| "remote connect timeout")??;
+        stack
+            .wrap(tcp)
+            .await
+            .map_err(|e| format!("transport stack wrap failed: {e}"))?
+    };
+
+    let hdr = trojan_proto::build_request_header(user_hash, cmd, &target)?;
+    upstream.write_all(&hdr).await?;
+    upstream.flush().await?;
+
+    let (mut lr, mut lw) = tokio::io::split(local_stream);
+    let (mut ur, mut uw) = tokio::io::split(upstream);
+    let _ = relay_split_bidirectional(&mut lr, &mut lw, &mut ur, &mut uw, idle_timeout, shutdown_rx).await;
+    Ok(())
 }

@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{AppConfig, RunType};
+use crate::plugins::PluginAction;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -13,7 +14,7 @@ use crate::config::{AppConfig, RunType};
 )]
 pub struct CliArgs {
     /// Path to YAML or JSON configuration file (compatible with /etc/tg-ops/config.yaml).
-    #[arg(short = 'c', long = "config", default_value = "config.yaml")]
+    #[arg(short = 'c', long = "config", global = true, default_value = "config.yaml")]
     pub config: PathBuf,
 
     /// Validate configuration file and exit without starting the service.
@@ -21,8 +22,20 @@ pub struct CliArgs {
     pub check_config: bool,
 
     /// Override log level (trace, debug, info, warn, error).
-    #[arg(long = "log-level")]
+    #[arg(long = "log-level", global = true)]
     pub log_level: Option<String>,
+
+    #[command(subcommand)]
+    pub command: Option<SubCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SubCommand {
+    /// Manage optional external SIP003-Next plugins.
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
 }
 
 pub fn init_tracing(cfg: &AppConfig, cli_override: Option<&str>) {
@@ -40,6 +53,12 @@ pub fn init_tracing(cfg: &AppConfig, cli_override: Option<&str>) {
 pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args = CliArgs::parse();
     let cfg = AppConfig::from_file(&args.config)?;
+
+    if let Some(SubCommand::Plugin { action }) = args.command {
+        init_tracing(&cfg, args.log_level.as_deref());
+        return crate::plugins::run_plugin_cli(&cfg, action);
+    }
+
     cfg.validate()?;
 
     if args.check_config {

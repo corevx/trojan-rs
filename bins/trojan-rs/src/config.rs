@@ -144,6 +144,7 @@ pub struct AppConfig {
     pub mux: MuxConfig,
     pub reverse: ReverseConfig,
     pub shaping: ShapingConfig,
+    pub plugins: PluginsConfig,
 
     /// Tier 3 section names recognized and safely ignored (for drop-in trojan-go config compat).
     #[serde(skip)]
@@ -174,6 +175,7 @@ impl Default for AppConfig {
             mux: MuxConfig::default(),
             reverse: ReverseConfig::default(),
             shaping: ShapingConfig::default(),
+            plugins: PluginsConfig::default(),
             ignored_sections: Vec::new(),
         }
     }
@@ -461,6 +463,99 @@ pub struct ShapingConfig {
     pub keepalive_jitter: f64,
 }
 
+/// External SIP003-Next plugin host configuration (zero overhead when unused).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PluginsConfig {
+    /// Plugin names enabled for lazy fetch / runtime startup.
+    pub enabled: Vec<String>,
+    /// Local immutable plugin cache directory.
+    #[serde(alias = "cache-dir")]
+    pub cache_dir: Option<String>,
+    /// Runtime UDS directory (defaults to `$XDG_RUNTIME_DIR/trojan-rs` or `/var/lib/trojan-rs/run`).
+    #[serde(alias = "runtime-dir")]
+    pub runtime_dir: Option<String>,
+    /// GitHub repository `<owner>/<repo>` hosting official plugin releases.
+    pub repo: String,
+    /// Optional release tag override (defaults to `latest`).
+    pub tag: Option<String>,
+    /// Optional custom mirror base URL (overrides GitHub Releases URL).
+    #[serde(alias = "mirror-url")]
+    pub mirror_url: Option<String>,
+    /// Automatically fetch missing enabled plugins on startup.
+    #[serde(alias = "auto-fetch")]
+    pub auto_fetch: bool,
+    /// Allow loading manifests with older `manifest_epoch` than local lockfile.
+    #[serde(alias = "allow-downgrade")]
+    pub allow_downgrade: bool,
+    /// Pinned Ed25519 public keys (supports primary/backup rotation via `key_id`).
+    pub keys: Vec<PluginTrustedKeyConfig>,
+    /// Unix Domain Socket path receiving forward proxy requests from a `local-inbound` plugin.
+    #[serde(alias = "local-inbound-sock")]
+    pub local_inbound_sock: Option<String>,
+    /// Unix Domain Socket path of an `outbound-transport` plugin (e.g. `plugin-utls`).
+    #[serde(alias = "outbound-plugin-sock")]
+    pub outbound_plugin_sock: Option<String>,
+    /// Server-side `inbound-transport` UDS bridge entries.
+    #[serde(alias = "inbound-plugins")]
+    pub inbound_plugins: Vec<InboundPluginConfig>,
+}
+
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: Vec::new(),
+            cache_dir: None,
+            runtime_dir: None,
+            repo: "toimc/trojan-rs".to_owned(),
+            tag: None,
+            mirror_url: None,
+            auto_fetch: true,
+            allow_downgrade: false,
+            keys: Vec::new(),
+            local_inbound_sock: None,
+            outbound_plugin_sock: None,
+            inbound_plugins: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PluginTrustedKeyConfig {
+    #[serde(alias = "key-id")]
+    pub key_id: String,
+    #[serde(alias = "public-key-hex")]
+    pub public_key_hex: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct InboundPluginConfig {
+    pub name: String,
+    #[serde(alias = "sock-path")]
+    pub sock_path: String,
+    /// `"trojan-plain"` (outer TLS already stripped) or `"tls-raw"`.
+    #[serde(alias = "payload-mode")]
+    pub payload_mode: String,
+    #[serde(alias = "bin-path")]
+    pub bin_path: Option<String>,
+    #[serde(alias = "config-json")]
+    pub config_json: Option<String>,
+}
+
+impl Default for InboundPluginConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            sock_path: String::new(),
+            payload_mode: "trojan-plain".to_owned(),
+            bin_path: None,
+            config_json: None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum PortEntryRepr {
@@ -660,6 +755,32 @@ impl AppConfig {
             ));
         }
 
+        // Guard against conflicting legacy transport-plugin and V3 plugins.enabled.
+        let legacy_non_plaintext = self.transport_plugin.enabled
+            && !self.transport_plugin.plugin_type.trim().is_empty()
+            && !self
+                .transport_plugin
+                .plugin_type
+                .eq_ignore_ascii_case("plaintext");
+        if legacy_non_plaintext && !self.plugins.enabled.is_empty() {
+            return Err(ConfigError::Invalid(
+                "legacy transport_plugin (non-plaintext) cannot be enabled together with plugins.enabled; migrate to V3 plugins".to_string(),
+            ));
+        }
+        for ip in &self.plugins.inbound_plugins {
+            if ip.sock_path.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "plugins.inbound_plugins[].sock_path must not be empty".to_string(),
+                ));
+            }
+            if !matches!(ip.payload_mode.as_str(), "trojan-plain" | "tls-raw") {
+                return Err(ConfigError::Invalid(format!(
+                    "unsupported plugins.inbound_plugins[].payload_mode: '{}' (expected 'trojan-plain' or 'tls-raw')",
+                    ip.payload_mode
+                )));
+            }
+        }
+
         match self.run_type {
             RunType::Server | RunType::Cascade => {
                 if self.local_port == 0 {
@@ -734,9 +855,16 @@ impl AppConfig {
                             .to_string(),
                     ));
                 }
-                if !self.reverse.enabled || self.reverse.forwards.is_empty() {
+                let has_local_inbound = self
+                    .plugins
+                    .local_inbound_sock
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_local_inbound
+                    && (!self.reverse.enabled || self.reverse.forwards.is_empty())
+                {
                     return Err(ConfigError::Invalid(
-                        "client mode requires reverse.enabled=true and at least one entry in reverse.forwards"
+                        "client mode requires reverse.enabled=true with reverse.forwards, or plugins.local_inbound_sock"
                             .to_string(),
                     ));
                 }

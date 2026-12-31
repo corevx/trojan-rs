@@ -11,11 +11,13 @@ workspace = true
 default = ["tls-aws-lc-rs"]
 tls-aws-lc-rs = ["transport-tls/tls-aws-lc-rs"]
 tls-ring = ["transport-tls/tls-ring"]
+plugins = ["dep:plugin-host", "tokio/process"]
 
 [dependencies]
 bytes.workspace = true
 clap.workspace = true
 hex.workspace = true
+plugin-host = { workspace = true, optional = true }
 rand.workspace = true
 secrecy.workspace = true
 serde.workspace = true
@@ -40,6 +42,7 @@ mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 base64.workspace = true
+ed25519-dalek.workspace = true
 rcgen.workspace = true
 sha1.workspace = true
 tempfile.workspace = true

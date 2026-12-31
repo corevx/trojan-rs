@@ -16,7 +16,7 @@
 | 阶段 | 名称 | 状态 | 核心产物 |
 |---|---|---|---|
 | **Phase 1** | 微内核解耦与零中断热重载 | **已完成并提交（`9569341`，83 passed / 0 warnings）** | `crates/trojan-core`、`ServerState` 拆分、`SIGHUP` 热重载、`e2e_rust.rs` 热重载测试 |
-| **Phase 2** | 外置插件宿主与 GitHub Releases 分发 | **进行中（2.1 `crates/plugin-host` 核心模块已落盘，91 passed / 0 warnings）** | `crates/plugin-host`、SIP003-Next UDS 桥接、Ed25519 验签、`trojan-rs plugin sync`（按需 + 全量） |
+| **Phase 2** | 外置插件宿主与 GitHub Releases 分发 | **已完成本地核心与接线（93 passed / 0 warnings，待 Linux `musl` 体积与 `cargo-deny` 复核）** | `crates/plugin-host`、SIP003-Next UDS 桥接、Ed25519 验签、`trojan-rs plugin sync`（按需 + 全量） |
 | **Phase 3** | 首批官方外置插件生态 | 待启动 | `plugin-socks5`、`plugin-utls`、`plugin-shadowtls`、`plugin-httpupgrade` 及 GitHub Releases 自动化发版清单 |
 | **Phase 4** | 正向 Mux v2/UDP 与控制面可观测性 | 待启动 | 正向 Mux `smux v2` + UDP 子流、`plugin-metrics`、`plugin-auth-http` |
 
@@ -88,24 +88,24 @@
   - 控制面角色（`control-auth` / `control-router` / `control-metrics`）：轻量 JSON/长度前缀 RPC over UDS，核心侧强制挂接本地 LRU/TTL 缓存（如 30s + 负缓存），不进入数据转发热路径。
   - **`SIGHUP` 边界约定**：收到 `SIGHUP` 时，数据面 `inbound-transport` 插件在 Phase 2 不做热迁移（启停或参数变更需重启进程）；控制面插件支持清空本地缓存与平滑重连。
   - Supervisor 监控子进程退出，异常崩溃按指数退避自动拉起；主进程收到 `SIGTERM`/`SIGINT` 时优雅清理子进程与 UDS 文件，避免僵尸进程。
-- [ ] **构建与容器打包配套**
+- [x] **构建与容器打包配套（`Dockerfile` 已预建 `/var/lib/trojan-rs/plugins` 与 `/var/lib/trojan-rs/run`，权限 `0700`、属主 `trojan:trojan`）**
   - `Dockerfile`：若后续新增 `plugins/` 工作区需同步增加 `COPY plugins ./plugins`（或独立构建）；运行时镜像预建 `/var/lib/trojan-rs/plugins` 与 `/var/lib/trojan-rs/run`（权限 `0700`，归属 `trojan:trojan`），满足非 root PID 1 容器开箱即用。
 
 ### 2.2 CLI、配置治理与客户端正向出站闭环（`bins/trojan-rs`）
 
-- [ ] **配置扩展与旧版 `transport-plugin` 冲突治理（`config.rs`）**：
+- [x] **配置扩展与旧版 `transport-plugin` 冲突治理（`config.rs`，已落盘并接入 `validate()`）**：
   - 在 `AppConfig` 中新增可选 `plugins` 配置段（未配置时零初始化开销）。
   - 明确与存量 `trojan-go` 兼容字段 `transport_plugin` 的边界：若同时启用非 `plaintext` 的 `transport_plugin.enabled = true` 与 `plugins.enabled`，`validate()` 直接报错拒绝并提示迁移（或仅在 `plugins.enabled` 为空时允许将 `transport_plugin.command` 显式映射为本地离线插件模式），防止旧配置静默失效。
   - 放宽 `RunType::Client` 校验：当启用了 `local-inbound` 角色插件（如 `plugin-socks5`）时，不再强制要求 `reverse.enabled = true`，支持纯正向客户端或正向+反向混合运行。
-- [ ] **客户端正向 Trojan 出站转发器（`client.rs`）**：
+- [x] **客户端正向 Trojan 出站转发器（`client.rs`，`run_local_inbound_uds_loop` 已落盘并通过端到端回环测试）**：
   - 新增本地 UDS 正向请求接收循环，接收 `local-inbound` 插件传入的目标 `TargetAddr` 与数据流，复用 `ClientTransportStack` 向远端服务端发起标准 Trojan `Command::Connect (0x01)`、`Command::UdpAssociate (0x03)`（及可选 `Command::Mux (0x7f)` 会话池），打通 `plugin-socks5` → `trojan-rs` 客户端 → 远端 Trojan 服务端的完整数据面闭环。
-- [ ] 在 `bins/trojan-rs/src/cli.rs` 新增子命令：
+- [x] 在 `bins/trojan-rs/src/cli.rs` 与 `plugins.rs` 新增子命令（`plugin sync --all` / `sync --name` / `list` / `verify` / `clean`）：
   - `trojan-rs plugin sync --all`（一次性下载 GitHub Releases 全部官方扩展能力）
   - `trojan-rs plugin sync --name <plugin>`（按需下载单个指定插件）
   - `trojan-rs plugin list`（列出本地已缓存与当前启用的插件及校验状态）
   - `trojan-rs plugin verify`（重新核验本地缓存所有插件的 SHA-256 与签名）
   - `trojan-rs plugin clean`（清理过期或未使用的插件缓存）
-- [ ] 将 `PluginHost` 接入 `ClientTransportStack`（新增 `PluginUds` 变体）与服务端 `accept`/`handshake` 入口。
+- [x] 将 `PluginHost` UDS 入站桥接（`payload_mode`: `trojan-plain` / `tls-raw` + `ConnMeta`）接入服务端 `server/mod.rs`，并将 `outbound_plugin_sock` 接入客户端正向出站路径。
 
 ### Phase 2 验收标准
 
