@@ -76,6 +76,18 @@ impl PluginRole {
             Self::ControlMetrics => "control-metrics",
         }
     }
+
+    /// Returns `true` when the host (`trojan-rs`) binds `sock_path` and the plugin
+    /// connects as a client; returns `false` when the plugin binds `sock_path` itself.
+    pub const fn host_binds_socket(self) -> bool {
+        match self {
+            Self::InboundTransport | Self::LocalInbound => true,
+            Self::OutboundTransport
+            | Self::ControlAuth
+            | Self::ControlRouter
+            | Self::ControlMetrics => false,
+        }
+    }
 }
 
 /// Inbound transport payload framing handed over UDS to `trojan-rs` server.

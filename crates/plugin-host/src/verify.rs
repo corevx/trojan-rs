@@ -5,6 +5,32 @@ use subtle::ConstantTimeEq;
 use crate::PluginError;
 use crate::manifest::ManifestSignatureEnvelope;
 
+/// Key identifier for the built-in official 2026 release signing key.
+pub const OFFICIAL_KEY_ID: &str = "official-2026";
+
+/// Placeholder 32-byte Ed25519 verifying key for `official-2026`.
+///
+/// Derived as a nothing-up-my-sleeve prime-order curve point
+/// (`8 * H("trojan-rs-official-2026-placeholder-0")`) so it is strictly valid
+/// for `VerifyingKey::from_bytes` while having no known private key.
+/// Replace these bytes with the real production public key corresponding to
+/// `PLUGINS_ED25519_SECRET_KEY_HEX` before shipping signed official releases.
+pub const OFFICIAL_PUBLIC_KEY_2026: [u8; 32] = [
+    0x42, 0xf0, 0x2f, 0xd2, 0x4c, 0xf4, 0x02, 0x26,
+    0x3d, 0x84, 0x28, 0xc5, 0xc2, 0x3f, 0x9a, 0x65,
+    0x5d, 0x00, 0xf1, 0x15, 0xb6, 0x91, 0xe0, 0x18,
+    0xe9, 0xf0, 0x30, 0x06, 0x4e, 0xf9, 0x02, 0xf9,
+];
+
+/// Returns the built-in official trusted keys used as a fallback when
+/// `cfg.plugins.keys` is empty.
+pub fn default_trusted_keys() -> Vec<TrustedKey> {
+    vec![TrustedKey {
+        key_id: OFFICIAL_KEY_ID.to_owned(),
+        public_key: OFFICIAL_PUBLIC_KEY_2026,
+    }]
+}
+
 /// A pinned Ed25519 public key identified by `key_id` (supports smooth rotation).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedKey {

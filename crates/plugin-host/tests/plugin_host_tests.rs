@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use ed25519_dalek::{Signer, SigningKey};
 use plugin_host::{
-    ConnMeta, InstalledPlugin, ManifestLock,
-    ManifestSignatureEnvelope, PayloadMode, PluginCache, PluginEntry, PluginError, PluginManifest,
-    PluginPlatformAsset, PluginProcessSpec, PluginRole, PluginSupervisor, ReleaseSource, SyncLock,
-    TrustedKey, TrustedKeyring, check_anti_rollback, is_core_compatible, sha256_hex,
+    ConnMeta, InstalledPlugin, ManifestLock, ManifestSignatureEnvelope, OFFICIAL_KEY_ID,
+    PayloadMode, PluginCache, PluginEntry, PluginError, PluginManifest, PluginPlatformAsset,
+    PluginProcessSpec, PluginRole, PluginSupervisor, ReleaseSource, SyncLock, TrustedKey,
+    TrustedKeyring, check_anti_rollback, default_trusted_keys, is_core_compatible, sha256_hex,
     verify_sha256,
 };
 
@@ -315,4 +315,93 @@ async fn supervisor_delivers_config_over_stdin_without_secret_env_and_exits_on_e
     assert!(content.contains("top-secret-token"));
 
     sup.shutdown().await;
+}
+
+#[test]
+fn plugin_role_host_binds_socket_matrix() {
+    assert!(PluginRole::InboundTransport.host_binds_socket());
+    assert!(PluginRole::LocalInbound.host_binds_socket());
+    assert!(!PluginRole::OutboundTransport.host_binds_socket());
+    assert!(!PluginRole::ControlAuth.host_binds_socket());
+    assert!(!PluginRole::ControlRouter.host_binds_socket());
+    assert!(!PluginRole::ControlMetrics.host_binds_socket());
+}
+
+#[test]
+fn default_trusted_keys_contains_valid_official_key() {
+    let keys = default_trusted_keys();
+    assert_eq!(keys.len(), 1);
+    let key = keys.first().unwrap_or_else(|| panic!("missing default key"));
+    assert_eq!(key.key_id, OFFICIAL_KEY_ID);
+    assert!(ed25519_dalek::VerifyingKey::from_bytes(&key.public_key).is_ok());
+
+    let keyring = TrustedKeyring::new(keys);
+    let forged = ManifestSignatureEnvelope {
+        key_id: OFFICIAL_KEY_ID.to_owned(),
+        signature_hex: hex::encode([0u8; 64]),
+    };
+    assert!(matches!(
+        keyring.verify_manifest_bytes(b"{}", &forged),
+        Err(PluginError::BadSignature(_))
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervisor_preserves_host_bound_socket_and_rejects_early_exit_for_plugin_bound() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+
+    // 1) host_binds_socket == true: host socket MUST NOT be deleted on shutdown.
+    let host_sock = dir.path().join("run").join("host.sock");
+    std::fs::create_dir_all(host_sock.parent().unwrap_or_else(|| panic!("parent")))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let _listener =
+        tokio::net::UnixListener::bind(&host_sock).unwrap_or_else(|e| panic!("{e}"));
+    let idle_script = dir.path().join("idle.sh");
+    std::fs::write(&idle_script, "#!/bin/sh\ncat >/dev/null\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut perms = std::fs::metadata(&idle_script)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&idle_script, perms).unwrap_or_else(|e| panic!("{e}"));
+
+    let spec = PluginProcessSpec::new(
+        "idle-inbound",
+        PluginRole::InboundTransport,
+        idle_script,
+        host_sock.clone(),
+        "{}",
+    );
+    let sup = PluginSupervisor::start(spec)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    sup.shutdown().await;
+    assert!(
+        host_sock.exists(),
+        "host-bound socket must not be removed on shutdown"
+    );
+
+    // 2) host_binds_socket == false: early exit before socket bind returns Runtime error.
+    let fail_script = dir.path().join("fail.sh");
+    std::fs::write(&fail_script, "#!/bin/sh\nexit 1\n").unwrap_or_else(|e| panic!("{e}"));
+    let mut perms = std::fs::metadata(&fail_script)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fail_script, perms).unwrap_or_else(|e| panic!("{e}"));
+
+    let plugin_sock = dir.path().join("run").join("auth.sock");
+    let mut fail_spec = PluginProcessSpec::new(
+        "fail-auth",
+        PluginRole::ControlAuth,
+        fail_script,
+        plugin_sock,
+        "{}",
+    );
+    fail_spec.ready_timeout = Duration::from_secs(2);
+    let res = PluginSupervisor::start(fail_spec).await;
+    assert!(matches!(res, Err(PluginError::Runtime(_))));
 }
