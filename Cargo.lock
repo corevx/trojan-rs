@@ -663,7 +663,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plugin-auth-http"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-host"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-httpupgrade"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-metrics"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-socks5"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1098,7 +1098,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "smux-shaped"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "rand",
@@ -1337,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "transport-tls"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "rcgen",
@@ -1358,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "trojan-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "tokio",
  "tracing",
@@ -1369,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "trojan-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "hex",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "trojan-rs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1627,7 +1627,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "ws-lite"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
