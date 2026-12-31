@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
@@ -15,11 +15,13 @@ use transport_tls::{
     relay_half_close,
 };
 use trojan_proto::{
-    Command, RewindStream, SniffConfig, SniffOutcome, safe_hash_prefix, sniff_and_auth,
+    Command, FallbackReason, RewindStream, SniffConfig, SniffOutcome, TrojanRequest, UserHash,
+    read_trojan_tail, safe_hash_prefix, sniff_and_auth,
 };
 use ws_lite::{ServerHandshakeOutcome, accept_with_preread};
 
 use super::ServerState;
+use super::control::ActiveConnGuard;
 use super::proxy::{handle_connect, handle_mux_session, handle_udp_associate};
 use super::reverse::handle_reverse_session;
 use crate::util::wait_shutdown;
@@ -205,6 +207,63 @@ pub(crate) async fn handle_trojan_transport<S>(
     drop(permit);
 
     match outcome {
+        SniffOutcome::Fallback {
+            reason: FallbackReason::AuthFailed,
+        } => {
+            if let Some(ref auth_client) = state.control_auth {
+                let mut prefix = [0u8; 58];
+                let read_ok = tokio::time::timeout(
+                    sniff_cfg.tail_timeout,
+                    stream.read_exact(&mut prefix),
+                )
+                .await;
+                if matches!(read_ok, Ok(Ok(_)))
+                    && let Some(hash_slice) = prefix.get(..56)
+                    && let Ok(user_hash) = UserHash::from_hex_bytes(hash_slice)
+                {
+                    let allowed = tokio::select! {
+                        _ = wait_shutdown(&mut shut_rx) => return,
+                        r = auth_client.check_hash(&user_hash) => r,
+                    };
+                    if allowed {
+                        let tail_res = tokio::select! {
+                            _ = wait_shutdown(&mut shut_rx) => return,
+                            r = tokio::time::timeout(
+                                sniff_cfg.tail_timeout,
+                                read_trojan_tail(&mut stream),
+                            ) => r,
+                        };
+                        match tail_res {
+                            Ok(Ok((command, target))) => {
+                                let request = TrojanRequest {
+                                    user_hash,
+                                    command,
+                                    target,
+                                };
+                                handle_authenticated_request(stream, peer, request, &policy, state)
+                                    .await;
+                                return;
+                            }
+                            _ => {
+                                // Never replay an authenticated credential hash to fallback.
+                                tracing::debug!(
+                                    peer = %peer,
+                                    "closing malformed externally-authenticated trojan request"
+                                );
+                                stream.release();
+                                return;
+                            }
+                        }
+                    }
+                }
+                tracing::debug!(peer = %peer, "control-auth rejected; falling back");
+                let prefixed = PrefixedStream::new(prefix.to_vec(), stream);
+                handle_fallback(prefixed, peer, &state).await;
+                return;
+            }
+            tracing::debug!(peer = %peer, reason = ?FallbackReason::AuthFailed, "falling back non-trojan connection");
+            handle_fallback(stream, peer, &state).await;
+        }
         SniffOutcome::Fallback { reason } => {
             tracing::debug!(peer = %peer, reason = ?reason, "falling back non-trojan connection");
             handle_fallback(stream, peer, &state).await;
@@ -215,68 +274,80 @@ pub(crate) async fn handle_trojan_transport<S>(
             stream.release();
         }
         SniffOutcome::Trojan { request } => {
-            let hash_prefix = safe_hash_prefix(request.user_hash.prefix().as_bytes());
-            let Ok(_active_permit) = Arc::clone(&state.limits.active_conn_sem).try_acquire_owned()
-            else {
-                tracing::warn!(peer = %peer, user = %hash_prefix, "max active connections reached");
-                return;
-            };
-            let _quota = policy.ip_quota.try_acquire(&request.user_hash, peer.ip());
-            if _quota.is_none() {
-                tracing::warn!(peer = %peer, user = %hash_prefix, "IP quota exceeded");
+            handle_authenticated_request(stream, peer, request, &policy, state).await;
+        }
+    }
+}
+
+async fn handle_authenticated_request<S>(
+    stream: S,
+    peer: SocketAddr,
+    request: TrojanRequest,
+    policy: &trojan_core::ReloadablePolicy,
+    state: Arc<ServerState>,
+) where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let hash_prefix = safe_hash_prefix(request.user_hash.prefix().as_bytes());
+    let Ok(_active_permit) = Arc::clone(&state.limits.active_conn_sem).try_acquire_owned() else {
+        tracing::warn!(peer = %peer, user = %hash_prefix, "max active connections reached");
+        return;
+    };
+    let _quota = policy.ip_quota.try_acquire(&request.user_hash, peer.ip());
+    if _quota.is_none() {
+        tracing::warn!(peer = %peer, user = %hash_prefix, "IP quota exceeded");
+        return;
+    }
+    let _metrics_guard = ActiveConnGuard::enter(&state.metrics);
+    tracing::debug!(
+        peer = %peer,
+        user = %hash_prefix,
+        cmd = ?request.command,
+        "trojan request authenticated"
+    );
+
+    match request.command {
+        Command::Connect => {
+            if request.is_mux_conn() {
+                if state.reverse_cfg.only {
+                    tracing::warn!(peer = %peer, user = %hash_prefix, "mux rejected in cascade reverse-only mode");
+                    return;
+                }
+                handle_mux_session(stream, peer, request, state).await;
+            } else {
+                if state.reverse_cfg.only {
+                    tracing::warn!(peer = %peer, user = %hash_prefix, "connect rejected in cascade reverse-only mode");
+                    return;
+                }
+                handle_connect(stream, peer, request, state).await;
+            }
+        }
+        Command::Mux => {
+            if state.reverse_cfg.only {
+                tracing::warn!(peer = %peer, user = %hash_prefix, "mux rejected in cascade reverse-only mode");
                 return;
             }
-            tracing::debug!(
-                peer = %peer,
-                user = %hash_prefix,
-                cmd = ?request.command,
-                "trojan request authenticated"
-            );
-
-            match request.command {
-                Command::Connect => {
-                    if request.is_mux_conn() {
-                        if state.reverse_cfg.only {
-                            tracing::warn!(peer = %peer, user = %hash_prefix, "mux rejected in cascade reverse-only mode");
-                            return;
-                        }
-                        handle_mux_session(stream, peer, request, state).await;
-                    } else {
-                        if state.reverse_cfg.only {
-                            tracing::warn!(peer = %peer, user = %hash_prefix, "connect rejected in cascade reverse-only mode");
-                            return;
-                        }
-                        handle_connect(stream, peer, request, state).await;
-                    }
-                }
-                Command::Mux => {
-                    if state.reverse_cfg.only {
-                        tracing::warn!(peer = %peer, user = %hash_prefix, "mux rejected in cascade reverse-only mode");
-                        return;
-                    }
-                    handle_mux_session(stream, peer, request, state).await;
-                }
-                Command::UdpAssociate => {
-                    if state.reverse_cfg.only {
-                        tracing::warn!(peer = %peer, user = %hash_prefix, "udp rejected in cascade reverse-only mode");
-                        return;
-                    }
-                    handle_udp_associate(stream, peer, request, state).await;
-                }
-                Command::Reverse => {
-                    if state.reverse_cfg.enabled {
-                        handle_reverse_session(stream, peer, request, SmuxVersion::V1, state).await;
-                    } else {
-                        tracing::warn!(peer = %peer, user = %hash_prefix, "reverse disabled; rejecting");
-                    }
-                }
-                Command::ReverseV2 => {
-                    if state.reverse_cfg.enabled {
-                        handle_reverse_session(stream, peer, request, SmuxVersion::V2, state).await;
-                    } else {
-                        tracing::warn!(peer = %peer, user = %hash_prefix, "reverse disabled; rejecting v2");
-                    }
-                }
+            handle_mux_session(stream, peer, request, state).await;
+        }
+        Command::UdpAssociate => {
+            if state.reverse_cfg.only {
+                tracing::warn!(peer = %peer, user = %hash_prefix, "udp rejected in cascade reverse-only mode");
+                return;
+            }
+            handle_udp_associate(stream, peer, request, state).await;
+        }
+        Command::Reverse => {
+            if state.reverse_cfg.enabled {
+                handle_reverse_session(stream, peer, request, SmuxVersion::V1, state).await;
+            } else {
+                tracing::warn!(peer = %peer, user = %hash_prefix, "reverse disabled; rejecting");
+            }
+        }
+        Command::ReverseV2 => {
+            if state.reverse_cfg.enabled {
+                handle_reverse_session(stream, peer, request, SmuxVersion::V2, state).await;
+            } else {
+                tracing::warn!(peer = %peer, user = %hash_prefix, "reverse disabled; rejecting v2");
             }
         }
     }
@@ -286,6 +357,7 @@ pub(crate) async fn handle_fallback<S>(mut client: S, peer: SocketAddr, state: &
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    state.metrics.inc_fallback();
     let Ok(_fb_permit) = Arc::clone(&state.limits.fallback_sem).try_acquire_owned() else {
         tracing::warn!(peer = %peer, "fallback concurrency limit reached; dropping connection");
         return;

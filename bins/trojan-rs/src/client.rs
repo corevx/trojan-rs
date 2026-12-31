@@ -23,6 +23,58 @@ use crate::util::{format_host_port, relay_split_bidirectional, wait_shutdown};
 
 /// Minimum healthy session uptime before resetting reconnect backoff delay.
 const HEALTHY_UPTIME_FOR_BACKOFF_RESET: Duration = Duration::from_secs(30);
+/// Default max concurrent accepted streams on the local-inbound UDS bridge.
+#[cfg(all(feature = "plugins", unix))]
+const DEFAULT_LOCAL_INBOUND_MAX_CONNS: usize = 1024;
+/// Graceful drain timeout for in-flight local-inbound forward streams on shutdown.
+#[cfg(all(feature = "plugins", unix))]
+const LOCAL_INBOUND_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default dial timeout when connecting to the remote server or outbound plugin.
+#[cfg(all(feature = "plugins", unix))]
+const LOCAL_INBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(all(feature = "plugins", unix))]
+fn parse_host_port(addr: &str) -> Result<(String, u16), String> {
+    let trimmed = addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, port_part)) = rest.split_once("]:") else {
+            return Err(format!("invalid bracketed remote_addr: {addr}"));
+        };
+        let port: u16 = port_part
+            .parse()
+            .map_err(|_| format!("invalid port in remote_addr: {addr}"))?;
+        return Ok((host.to_owned(), port));
+    }
+    let Some((host, port_part)) = trimmed.rsplit_once(':') else {
+        return Err(format!("missing port in remote_addr: {addr}"));
+    };
+    let port: u16 = port_part
+        .parse()
+        .map_err(|_| format!("invalid port in remote_addr: {addr}"))?;
+    Ok((host.to_owned(), port))
+}
+
+#[cfg(all(feature = "plugins", unix))]
+fn build_plugin_uds_stack(
+    sock_path: PathBuf,
+    remote_addr: &str,
+    sni: &str,
+    handshake_timeout: Duration,
+) -> Result<ClientTransportStack, String> {
+    let (remote_host, remote_port) = parse_host_port(remote_addr)?;
+    let effective_sni = if sni.trim().is_empty() {
+        remote_host.clone()
+    } else {
+        sni.trim().to_owned()
+    };
+    Ok(ClientTransportStack::PluginUds {
+        sock_path,
+        remote_host,
+        remote_port,
+        sni: effective_sni,
+        handshake_timeout,
+    })
+}
 
 /// Run the reverse client mode (one supervised loop per entry in `reverse.forwards`).
 pub async fn run_client(
@@ -89,38 +141,63 @@ pub async fn run_client(
         keepalive_jitter: cfg.shaping.keepalive_jitter,
     };
 
-    let mut tasks = Vec::new();
+    #[cfg(feature = "plugins")]
+    let plugin_runtime = if !cfg.plugins.enabled.is_empty() {
+        Some(crate::plugins::PluginRuntime::bootstrap(&cfg.plugins).await?)
+    } else {
+        None
+    };
+
     #[cfg(all(feature = "plugins", unix))]
-    if let Some(sock_str) = cfg
+    let resolved_local_inbound: Option<PathBuf> = cfg
         .plugins
         .local_inbound_sock
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-    {
-        let sock_path = PathBuf::from(sock_str.trim());
+        .map(|s| PathBuf::from(s.trim()))
+        .or_else(|| {
+            plugin_runtime
+                .as_ref()
+                .and_then(|rt| rt.local_inbound_sock())
+                .map(std::path::Path::to_path_buf)
+        });
+
+    #[cfg(all(feature = "plugins", unix))]
+    let resolved_outbound_sock: Option<PathBuf> = cfg
+        .plugins
+        .outbound_plugin_sock
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| PathBuf::from(s.trim()))
+        .or_else(|| {
+            plugin_runtime
+                .as_ref()
+                .and_then(|rt| rt.outbound_transport_sock())
+                .map(std::path::Path::to_path_buf)
+        });
+
+    let handshake_timeout = Duration::from_secs(cfg.handshake_timeout_secs.clamp(1, 15));
+    let mut tasks = Vec::new();
+    #[cfg(all(feature = "plugins", unix))]
+    if let Some(sock_path) = resolved_local_inbound {
         let stack = ClientTransportStack::from_parts(
             tls_connector.clone(),
             ws_cfg.clone(),
-            Duration::from_secs(cfg.handshake_timeout_secs.clamp(1, 15)),
+            handshake_timeout,
         );
-        let outbound_sock = cfg
-            .plugins
-            .outbound_plugin_sock
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| PathBuf::from(s.trim()));
         let fwd_remote = remote_addr.clone();
         let fwd_hash = Arc::clone(&user_hash);
         let fwd_shut = shutdown_rx.clone();
         let fwd_idle = (cfg.connect_idle_timeout_secs > 0)
             .then(|| Duration::from_secs(cfg.connect_idle_timeout_secs));
+        let fwd_out_sock = resolved_outbound_sock.clone();
         tasks.push(tokio::spawn(async move {
             if let Err(e) = run_local_inbound_uds_loop(
                 sock_path,
                 fwd_remote,
                 fwd_hash,
                 stack,
-                outbound_sock,
+                fwd_out_sock,
                 fwd_idle,
                 fwd_shut,
             )
@@ -130,6 +207,17 @@ pub async fn run_client(
             }
         }));
     }
+
+    #[cfg(all(feature = "plugins", unix))]
+    let reverse_stack_override: Option<ClientTransportStack> = match resolved_outbound_sock {
+        Some(sock) => Some(build_plugin_uds_stack(
+            sock,
+            &remote_addr,
+            cfg.effective_sni(),
+            handshake_timeout,
+        )?),
+        None => None,
+    };
 
     for fwd in cfg.reverse.forwards.clone() {
         let params = ReverseForwardParams {
@@ -147,18 +235,38 @@ pub async fn run_client(
                 .effective_stream_idle_secs()
                 .map(Duration::from_secs),
             max_conns: cfg.reverse.max_conns_per_port.max(1),
-            handshake_timeout: Duration::from_secs(cfg.handshake_timeout_secs.clamp(1, 15)),
+            handshake_timeout,
             shaping,
             shutdown_rx: shutdown_rx.clone(),
         };
+        #[cfg(all(feature = "plugins", unix))]
+        let stack = reverse_stack_override.clone().unwrap_or_else(|| {
+            ClientTransportStack::from_parts(
+                params.tls_connector.clone(),
+                params.ws_cfg.clone(),
+                params.handshake_timeout,
+            )
+        });
+        #[cfg(not(all(feature = "plugins", unix)))]
+        let stack = ClientTransportStack::from_parts(
+            params.tls_connector.clone(),
+            params.ws_cfg.clone(),
+            params.handshake_timeout,
+        );
         tasks.push(tokio::spawn(async move {
-            run_reverse_forward_loop(params).await;
+            run_reverse_forward_loop_with_stack(params, stack).await;
         }));
     }
 
     for t in tasks {
         let _ = t.await;
     }
+
+    #[cfg(feature = "plugins")]
+    if let Some(rt) = plugin_runtime {
+        rt.shutdown().await;
+    }
+
     Ok(())
 }
 
@@ -185,44 +293,41 @@ pub async fn run_reverse_forward_once(
     params: &ReverseForwardParams,
     ready_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 ) -> Result<(), bool> {
+    let transport_stack = ClientTransportStack::from_parts(
+        params.tls_connector.clone(),
+        params.ws_cfg.clone(),
+        params.handshake_timeout,
+    );
+    run_reverse_forward_once_with_stack(params, &transport_stack, ready_tx).await
+}
+
+/// Runs a single reverse forward session once using an explicit [`ClientTransportStack`]
+/// (supports `PluginUds` outbound transport plugins seamlessly).
+pub async fn run_reverse_forward_once_with_stack(
+    params: &ReverseForwardParams,
+    transport_stack: &ClientTransportStack,
+    ready_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+) -> Result<(), bool> {
     let mut ready_tx = ready_tx;
     let mut shut_startup = params.shutdown_rx.clone();
 
-    let tcp = tokio::select! {
+    let mut underlay = tokio::select! {
         _ = wait_shutdown(&mut shut_startup) => return Ok(()),
-        res = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&params.remote_addr)) => {
+        res = tokio::time::timeout(
+            Duration::from_secs(10),
+            transport_stack.connect(&params.remote_addr),
+        ) => {
             match res {
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
                     if let Some(tx) = ready_tx.take() {
-                        let _ = tx.send(Err(e.to_string()));
+                        let _ = tx.send(Err(e));
                     }
                     return Err(false);
                 }
                 Err(_) => {
                     if let Some(tx) = ready_tx.take() {
                         let _ = tx.send(Err("connect timeout".to_owned()));
-                    }
-                    return Err(false);
-                }
-            }
-        }
-    };
-    let _ = tcp.set_nodelay(true);
-
-    let transport_stack = ClientTransportStack::from_parts(
-        params.tls_connector.clone(),
-        params.ws_cfg.clone(),
-        params.handshake_timeout,
-    );
-    let mut underlay = tokio::select! {
-        _ = wait_shutdown(&mut shut_startup) => return Ok(()),
-        res = transport_stack.wrap(tcp) => {
-            match res {
-                Ok(s) => s,
-                Err(e) => {
-                    if let Some(tx) = ready_tx.take() {
-                        let _ = tx.send(Err(e));
                     }
                     return Err(false);
                 }
@@ -488,7 +593,10 @@ pub async fn run_reverse_forward_once(
     Ok(())
 }
 
-async fn run_reverse_forward_loop(params: ReverseForwardParams) {
+async fn run_reverse_forward_loop_with_stack(
+    params: ReverseForwardParams,
+    transport_stack: ClientTransportStack,
+) {
     let mut shutdown = params.shutdown_rx.clone();
     let mut delay = Duration::from_secs(1);
     let max_delay = Duration::from_secs(30);
@@ -498,7 +606,7 @@ async fn run_reverse_forward_loop(params: ReverseForwardParams) {
             return;
         }
         let started = Instant::now();
-        match run_reverse_forward_once(&params, None).await {
+        match run_reverse_forward_once_with_stack(&params, &transport_stack, None).await {
             Ok(()) => {
                 if *shutdown.borrow() {
                     return;
@@ -571,28 +679,45 @@ pub async fn run_local_inbound_uds_loop(
     idle_timeout: Option<Duration>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let effective_stack = if let Some(out_sock) = outbound_plugin_sock {
+        build_plugin_uds_stack(out_sock, &remote_addr, "", LOCAL_INBOUND_CONNECT_TIMEOUT)?
+    } else {
+        stack
+    };
+
     let listener = plugin_host::uds::bind_plugin_socket(&sock_path)?;
     tracing::info!(sock = %sock_path.display(), "listening on local-inbound UDS forward bridge");
 
+    let sem = Arc::new(Semaphore::new(DEFAULT_LOCAL_INBOUND_MAX_CONNS));
+    let mut tasks = JoinSet::new();
+
     loop {
+        while tasks.try_join_next().is_some() {}
         tokio::select! {
             _ = wait_shutdown(&mut shutdown_rx) => break,
             accept_res = listener.accept() => {
                 let Ok((local_stream, _)) = accept_res else {
                     break;
                 };
+                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                    tracing::warn!(
+                        sock = %sock_path.display(),
+                        max_conns = DEFAULT_LOCAL_INBOUND_MAX_CONNS,
+                        "local-inbound UDS concurrency cap reached; dropping connection"
+                    );
+                    continue;
+                };
                 let remote = remote_addr.clone();
                 let hash = Arc::clone(&user_hash);
-                let stack_c = stack.clone();
-                let out_sock = outbound_plugin_sock.clone();
+                let stack_c = effective_stack.clone();
                 let shut_c = shutdown_rx.clone();
-                tokio::spawn(async move {
+                tasks.spawn(async move {
+                    let _permit = permit;
                     if let Err(e) = handle_local_inbound_stream(
                         local_stream,
                         &remote,
                         &hash,
                         &stack_c,
-                        out_sock.as_deref(),
                         idle_timeout,
                         shut_c,
                     )
@@ -605,6 +730,11 @@ pub async fn run_local_inbound_uds_loop(
         }
     }
 
+    let _ = tokio::time::timeout(LOCAL_INBOUND_DRAIN_TIMEOUT, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    tasks.shutdown().await;
     let _ = std::fs::remove_file(&sock_path);
     Ok(())
 }
@@ -615,31 +745,23 @@ async fn handle_local_inbound_stream(
     remote_addr: &str,
     user_hash: &UserHash,
     stack: &ClientTransportStack,
-    outbound_plugin_sock: Option<&std::path::Path>,
     idle_timeout: Option<Duration>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (cmd, target) = tokio::time::timeout(
-        Duration::from_secs(10),
+        LOCAL_INBOUND_CONNECT_TIMEOUT,
         trojan_proto::read_trojan_tail(&mut local_stream),
     )
     .await
     .map_err(|_| "local-inbound header timeout")??;
 
-    let mut upstream: trojan_core::BoxedStream = if let Some(sock) = outbound_plugin_sock {
-        let s = tokio::time::timeout(Duration::from_secs(10), tokio::net::UnixStream::connect(sock))
-            .await
-            .map_err(|_| "outbound plugin connect timeout")??;
-        trojan_core::BoxedStream::new(s)
-    } else {
-        let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(remote_addr))
-            .await
-            .map_err(|_| "remote connect timeout")??;
-        stack
-            .wrap(tcp)
-            .await
-            .map_err(|e| format!("transport stack wrap failed: {e}"))?
-    };
+    let mut upstream: trojan_core::BoxedStream = tokio::time::timeout(
+        LOCAL_INBOUND_CONNECT_TIMEOUT,
+        stack.connect(remote_addr),
+    )
+    .await
+    .map_err(|_| "remote connect timeout")?
+    .map_err(|e| format!("transport stack connect failed: {e}"))?;
 
     let hdr = trojan_proto::build_request_header(user_hash, cmd, &target)?;
     upstream.write_all(&hdr).await?;

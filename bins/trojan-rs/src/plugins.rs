@@ -30,12 +30,16 @@ pub enum PluginAction {
 
 #[cfg(feature = "plugins")]
 mod enabled {
-    use std::path::PathBuf;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
 
     use plugin_host::{
-        PluginCache, PluginFetcher, ReleaseSource, TrustedKey, TrustedKeyring,
-        current_target_triple,
+        PayloadMode, PluginCache, PluginFetcher, PluginRole, ReleaseSource, TrustedKey,
+        TrustedKeyring, current_target_triple, default_trusted_keys, resolve_runtime_dir,
     };
+
+    #[cfg(unix)]
+    use plugin_host::{PluginProcessSpec, PluginSupervisor};
 
     use super::PluginAction;
     use crate::config::{AppConfig, PluginsConfig};
@@ -46,7 +50,7 @@ mod enabled {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/var/lib/trojan-rs/plugins"));
+            .unwrap_or_else(default_cache_dir);
         PluginCache::new(root)
     }
 
@@ -60,19 +64,243 @@ mod enabled {
         ReleaseSource::github_latest(&cfg.repo)
     }
 
+    /// Builds the Ed25519 keyring used to verify plugin release manifests.
+    ///
+    /// When `cfg.keys` is empty, falls back to `plugin_host::default_trusted_keys()`.
+    /// When the user specifies one or more keys under `plugins.keys`, ONLY those
+    /// user-specified keys are trusted.
     pub fn build_keyring(
         cfg: &PluginsConfig,
     ) -> Result<TrustedKeyring, Box<dyn std::error::Error + Send + Sync>> {
-        let mut keys = Vec::with_capacity(cfg.keys.len());
-        for entry in &cfg.keys {
-            keys.push(TrustedKey::from_hex(&entry.key_id, &entry.public_key_hex)?);
-        }
+        let keys = if cfg.keys.is_empty() {
+            default_trusted_keys()
+        } else {
+            let mut custom = Vec::with_capacity(cfg.keys.len());
+            for entry in &cfg.keys {
+                custom.push(TrustedKey::from_hex(&entry.key_id, &entry.public_key_hex)?);
+            }
+            custom
+        };
         if keys.is_empty() {
             return Err(
-                "no Ed25519 trusted keys configured under plugins.keys (fail-closed)".into(),
+                "no Ed25519 trusted keys available for plugin verification (fail-closed)".into(),
             );
         }
         Ok(TrustedKeyring::new(keys))
+    }
+
+    /// Maps known official plugin binary names to their SIP003-Next role and optional payload mode.
+    pub fn infer_plugin_role(name: &str) -> (PluginRole, Option<PayloadMode>) {
+        match name {
+            "plugin-auth-http" => (PluginRole::ControlAuth, None),
+            "plugin-metrics" => (PluginRole::ControlMetrics, None),
+            "plugin-socks5" => (PluginRole::LocalInbound, None),
+            "plugin-httpupgrade" => (PluginRole::InboundTransport, Some(PayloadMode::TrojanPlain)),
+            "plugin-shadowtls" => (PluginRole::InboundTransport, Some(PayloadMode::TrojanPlain)),
+            "plugin-utls" => (PluginRole::OutboundTransport, None),
+            "plugin-router" => (PluginRole::ControlRouter, None),
+            _ => (PluginRole::OutboundTransport, None),
+        }
+    }
+
+    /// Manages enabled external SIP003-Next plugin subprocesses for the lifetime
+    /// of a server or client run.
+    pub struct PluginRuntime {
+        #[cfg(unix)]
+        supervisors: Vec<PluginSupervisor>,
+        sockets: HashMap<String, PathBuf>,
+        control_auth_sock: Option<PathBuf>,
+        control_metrics_sock: Option<PathBuf>,
+        outbound_transport_sock: Option<PathBuf>,
+        local_inbound_sock: Option<PathBuf>,
+        inbound_transport_socks: Vec<(String, PathBuf, PayloadMode)>,
+    }
+
+    impl PluginRuntime {
+        /// Returns an empty runtime with zero I/O or background tasks.
+        pub fn empty() -> Self {
+            Self {
+                #[cfg(unix)]
+                supervisors: Vec::new(),
+                sockets: HashMap::new(),
+                control_auth_sock: None,
+                control_metrics_sock: None,
+                outbound_transport_sock: None,
+                local_inbound_sock: None,
+                inbound_transport_socks: Vec::new(),
+            }
+        }
+
+        /// Bootstraps all plugins listed in `cfg.plugins.enabled`.
+        ///
+        /// 1. If `cfg.enabled` is empty, returns [`PluginRuntime::empty`] immediately.
+        /// 2. Checks `PluginCache` + `manifest.lock.json` and verifies SHA-256 digests.
+        /// 3. If any enabled plugin is missing/corrupt and `cfg.auto_fetch` is true,
+        ///    fetches them via `PluginFetcher::sync_selected`; otherwise returns an error.
+        /// 4. Allocates `<runtime-dir>/<name>.sock` via `resolve_runtime_dir`, injects
+        ///    the corresponding `cfg.plugin_configs` entry as stdin JSON, and starts each
+        ///    plugin via `PluginSupervisor`.
+        pub async fn bootstrap(
+            cfg: &PluginsConfig,
+        ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+            let enabled_names: Vec<String> = cfg
+                .enabled
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if enabled_names.is_empty() {
+                return Ok(Self::empty());
+            }
+
+            let cache = build_cache(cfg);
+            let mut lock = cache.read_lock()?.unwrap_or_default();
+            let mut missing = Vec::new();
+            for name in &enabled_names {
+                let cached_ok = match lock.installed.get(name) {
+                    Some(entry) => cache
+                        .verify_cached(&entry.name, &entry.version, &entry.target, &entry.sha256)
+                        .unwrap_or(false),
+                    None => false,
+                };
+                if !cached_ok {
+                    missing.push(name.clone());
+                }
+            }
+
+            if !missing.is_empty() {
+                if !cfg.auto_fetch {
+                    return Err(format!(
+                        "enabled plugin(s) missing or corrupt in cache '{}' and auto_fetch=false: {}",
+                        cache.root().display(),
+                        missing.join(", ")
+                    )
+                    .into());
+                }
+                let keyring = build_keyring(cfg)?;
+                let source = build_source(cfg);
+                let fetcher = PluginFetcher::new(source, keyring, env!("CARGO_PKG_VERSION"))
+                    .with_target(current_target_triple())
+                    .with_allow_downgrade(cfg.allow_downgrade);
+                let _installed = fetcher.sync_selected(&cache, &missing)?;
+                lock = cache.read_lock()?.unwrap_or_default();
+            }
+
+            let explicit_rt = cfg
+                .runtime_dir
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(Path::new);
+            let runtime_dir = resolve_runtime_dir(explicit_rt);
+
+            let mut runtime = Self::empty();
+            for name in &enabled_names {
+                let Some(entry) = lock.installed.get(name) else {
+                    return Err(format!(
+                        "plugin '{name}' is not recorded in manifest.lock.json after cache check"
+                    )
+                    .into());
+                };
+                let bin_path = cache.binary_path(&entry.name, &entry.version, &entry.target);
+                let (role, payload_mode) = infer_plugin_role(name);
+                let sock_path = runtime_dir.join(format!("{name}.sock"));
+
+                let config_json = cfg
+                    .plugin_configs
+                    .get(name)
+                    .map(serde_json::to_string)
+                    .transpose()?
+                    .unwrap_or_else(|| "{}".to_owned());
+
+                #[cfg(unix)]
+                {
+                    let mut spec = PluginProcessSpec::new(
+                        name.clone(),
+                        role,
+                        bin_path,
+                        sock_path.clone(),
+                        config_json,
+                    );
+                    spec.payload_mode = payload_mode;
+                    let supervisor = match PluginSupervisor::start(spec).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            runtime.shutdown().await;
+                            return Err(format!("failed to start plugin '{name}': {e}").into());
+                        }
+                    };
+                    runtime.supervisors.push(supervisor);
+                }
+
+                #[cfg(not(unix))]
+                {
+                    let _ = (bin_path, config_json, payload_mode);
+                    return Err(format!(
+                        "plugin '{name}' cannot be supervised on this platform (Unix required)"
+                    )
+                    .into());
+                }
+
+                runtime.sockets.insert(name.clone(), sock_path.clone());
+                match role {
+                    PluginRole::ControlAuth => {
+                        runtime.control_auth_sock = Some(sock_path);
+                    }
+                    PluginRole::ControlMetrics => {
+                        runtime.control_metrics_sock = Some(sock_path);
+                    }
+                    PluginRole::OutboundTransport => {
+                        runtime.outbound_transport_sock = Some(sock_path);
+                    }
+                    PluginRole::LocalInbound => {
+                        runtime.local_inbound_sock = Some(sock_path);
+                    }
+                    PluginRole::InboundTransport => {
+                        runtime.inbound_transport_socks.push((
+                            name.clone(),
+                            sock_path,
+                            payload_mode.unwrap_or(PayloadMode::TrojanPlain),
+                        ));
+                    }
+                    PluginRole::ControlRouter => {}
+                }
+            }
+
+            Ok(runtime)
+        }
+
+        pub fn control_auth_sock(&self) -> Option<&Path> {
+            self.control_auth_sock.as_deref()
+        }
+
+        pub fn control_metrics_sock(&self) -> Option<&Path> {
+            self.control_metrics_sock.as_deref()
+        }
+
+        pub fn outbound_transport_sock(&self) -> Option<&Path> {
+            self.outbound_transport_sock.as_deref()
+        }
+
+        pub fn local_inbound_sock(&self) -> Option<&Path> {
+            self.local_inbound_sock.as_deref()
+        }
+
+        pub fn inbound_transport_socks(&self) -> &[(String, PathBuf, PayloadMode)] {
+            &self.inbound_transport_socks
+        }
+
+        pub fn socket_for(&self, name: &str) -> Option<&Path> {
+            self.sockets.get(name).map(PathBuf::as_path)
+        }
+
+        /// Shuts down all supervised plugin subprocesses gracefully.
+        pub async fn shutdown(self) {
+            #[cfg(unix)]
+            for sup in self.supervisors {
+                sup.shutdown().await;
+            }
+        }
     }
 
     pub fn run_plugin_cli(
@@ -162,10 +390,81 @@ mod enabled {
     pub fn default_cache_dir() -> PathBuf {
         PathBuf::from("/var/lib/trojan-rs/plugins")
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::config::PluginTrustedKeyConfig;
+        use ed25519_dalek::SigningKey;
+
+        #[test]
+        fn build_keyring_falls_back_to_default_trusted_keys() {
+            let cfg = PluginsConfig::default();
+            let ring = build_keyring(&cfg).unwrap_or_else(|e| panic!("default keyring: {e}"));
+            assert!(!ring.is_empty());
+        }
+
+        #[test]
+        fn build_keyring_trusts_only_user_specified_keys() {
+            use ed25519_dalek::Signer;
+            use plugin_host::ManifestSignatureEnvelope;
+
+            let signing = SigningKey::from_bytes(&[7u8; 32]);
+            let pub_hex = hex::encode(signing.verifying_key().to_bytes());
+            let cfg = PluginsConfig {
+                keys: vec![PluginTrustedKeyConfig {
+                    key_id: "custom-2026".to_owned(),
+                    public_key_hex: pub_hex,
+                }],
+                ..PluginsConfig::default()
+            };
+            let ring = build_keyring(&cfg).unwrap_or_else(|e| panic!("custom keyring: {e}"));
+            let payload = br#"{"manifest_epoch":1,"plugins":[]}"#;
+            let sig = signing.sign(payload);
+            let env_custom = ManifestSignatureEnvelope {
+                key_id: "custom-2026".to_owned(),
+                signature_hex: hex::encode(sig.to_bytes()),
+            };
+            assert!(ring.verify_manifest_bytes(payload, &env_custom).is_ok());
+
+            let env_official = ManifestSignatureEnvelope {
+                key_id: plugin_host::OFFICIAL_KEY_ID.to_owned(),
+                signature_hex: hex::encode(sig.to_bytes()),
+            };
+            assert!(ring.verify_manifest_bytes(payload, &env_official).is_err());
+        }
+
+        #[test]
+        fn infer_plugin_role_maps_official_plugins() {
+            assert_eq!(
+                infer_plugin_role("plugin-auth-http"),
+                (PluginRole::ControlAuth, None)
+            );
+            assert_eq!(
+                infer_plugin_role("plugin-metrics"),
+                (PluginRole::ControlMetrics, None)
+            );
+            assert_eq!(
+                infer_plugin_role("plugin-socks5"),
+                (PluginRole::LocalInbound, None)
+            );
+            assert_eq!(
+                infer_plugin_role("plugin-httpupgrade"),
+                (PluginRole::InboundTransport, Some(PayloadMode::TrojanPlain))
+            );
+            assert_eq!(
+                infer_plugin_role("plugin-utls"),
+                (PluginRole::OutboundTransport, None)
+            );
+        }
+    }
 }
 
 #[cfg(feature = "plugins")]
-pub use enabled::{build_cache, build_keyring, build_source, default_cache_dir, run_plugin_cli};
+pub use enabled::{
+    PluginRuntime, build_cache, build_keyring, build_source, default_cache_dir,
+    infer_plugin_role, run_plugin_cli,
+};
 
 #[cfg(not(feature = "plugins"))]
 pub fn run_plugin_cli(
