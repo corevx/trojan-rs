@@ -19,7 +19,8 @@ pub use manifest::{
 pub use supervisor::{PluginProcessSpec, PluginSupervisor};
 pub use uds::{ConnMeta, ENV_PLUGIN_ROLE, ENV_PLUGIN_SOCK, resolve_runtime_dir};
 pub use verify::{
-    TrustedKey, TrustedKeyring, check_anti_rollback, sha256_hex, verify_sha256,
+    OFFICIAL_KEY_ID, OFFICIAL_PUBLIC_KEY_2026, TrustedKey, TrustedKeyring, check_anti_rollback,
+    default_trusted_keys, sha256_hex, verify_sha256,
 };
 
 /// Errors produced by the external plugin host, manifest verifier, cache, or supervisor.

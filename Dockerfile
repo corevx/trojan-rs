@@ -32,6 +32,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock deny.toml ./
 COPY crates ./crates
 COPY bins ./bins
+COPY plugins ./plugins
 
 ARG CARGO_FEATURES=""
 RUN set -f; if [ -n "${CARGO_FEATURES}" ]; then \

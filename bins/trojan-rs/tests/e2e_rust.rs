@@ -1276,8 +1276,39 @@ async fn forward_mux_v2_auto_negotiates_and_echoes() -> TestResult {
     let mut got = vec![0u8; payload.len()];
     stream.read_exact(&mut got).await?;
     assert_eq!(got.as_slice(), payload);
-
     drop(stream);
+
+    // P2-2: Verify Command::UdpAssociate sub-stream over the same mux v2 session.
+    let udp_echo = UdpSocket::bind("127.0.0.1:0").await?;
+    let udp_addr = udp_echo.local_addr()?;
+    let udp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        if let Ok((n, from)) = udp_echo.recv_from(&mut buf).await
+            && let Some(data) = buf.get(..n)
+        {
+            let _ = udp_echo.send_to(data, from).await;
+        }
+    });
+
+    let mut udp_stream = sess.open_stream().await?;
+    let mut udp_ss_hdr = bytes::BytesMut::new();
+    udp_ss_hdr.extend_from_slice(&[Command::UdpAssociate as u8]);
+    TargetAddr::from_ip_port(udp_addr.ip(), udp_addr.port()).encode(&mut udp_ss_hdr)?;
+    let udp_payload = b"forward-mux-v2-udp-ping";
+    let udp_pkt = encode_udp_packet(
+        &TargetAddr::from_ip_port(udp_addr.ip(), udp_addr.port()),
+        udp_payload,
+    )?;
+    udp_stream.write_all(&udp_ss_hdr).await?;
+    udp_stream.write_all(&udp_pkt).await?;
+    udp_stream.flush().await?;
+
+    let udp_reply =
+        tokio::time::timeout(Duration::from_secs(5), read_udp_packet(&mut udp_stream)).await??;
+    assert_eq!(udp_reply.payload.as_ref(), udp_payload);
+    let _ = udp_task.await;
+
+    drop(udp_stream);
     drop(sess);
     srv.shutdown_and_wait().await;
     echo_task.abort();

@@ -47,8 +47,10 @@ mod unix_impl {
     use std::time::Duration;
 
     use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixStream;
     use tokio::process::{Child, ChildStdin, Command};
     use tokio::sync::watch;
+    use tokio::time::Instant;
 
     use super::PluginProcessSpec;
     use crate::PluginError;
@@ -68,13 +70,23 @@ mod unix_impl {
 
     impl PluginSupervisor {
         /// Starts supervising the plugin subprocess in a background Tokio task.
-        /// Validates the binary executes cleanly on first spawn and waits until the
-        /// socket file exists (or `ready_timeout` elapses).
+        /// Validates the binary executes cleanly on first spawn. When the plugin
+        /// binds the socket itself (`!spec.role.host_binds_socket()`), polls
+        /// `UnixStream::connect` until ready or `ready_timeout` elapses.
         pub async fn start(spec: PluginProcessSpec) -> Result<Self, PluginError> {
             if let Some(parent) = spec.sock_path.parent() {
                 crate::uds::ensure_runtime_dir(parent)?;
             }
-            let (child, stdin) = spawn_once(&spec).await?;
+            let (mut child, stdin) = spawn_once(&spec).await?;
+            if !spec.role.host_binds_socket()
+                && let Err(e) = wait_for_socket_ready(&mut child, &spec).await
+            {
+                drop(stdin);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = fs::remove_file(&spec.sock_path);
+                return Err(e);
+            }
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
             let task_spec = spec.clone();
@@ -91,19 +103,55 @@ mod unix_impl {
             &self.spec
         }
 
-        /// Triggers graceful shutdown, waits for supervisor cleanup, and removes the socket file.
+        /// Triggers graceful shutdown, waits for supervisor cleanup, and removes the socket file
+        /// only when the plugin (not the host) owns it.
         pub async fn shutdown(mut self) {
             let _ = self.shutdown_tx.send(true);
             if let Some(task) = self.task.take() {
                 let _ = task.await;
             }
-            let _ = fs::remove_file(&self.spec.sock_path);
+            if !self.spec.role.host_binds_socket() {
+                let _ = fs::remove_file(&self.spec.sock_path);
+            }
         }
     }
 
     impl Drop for PluginSupervisor {
         fn drop(&mut self) {
             let _ = self.shutdown_tx.send(true);
+        }
+    }
+
+    async fn wait_for_socket_ready(
+        child: &mut Child,
+        spec: &PluginProcessSpec,
+    ) -> Result<(), PluginError> {
+        const POLL_INTERVAL: Duration = Duration::from_millis(25);
+        let deadline = Instant::now() + spec.ready_timeout;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Err(PluginError::Runtime(format!(
+                    "plugin '{}' exited early with {status} before socket '{}' was ready",
+                    spec.name,
+                    spec.sock_path.display()
+                )));
+            }
+            match UnixStream::connect(&spec.sock_path).await {
+                Ok(_stream) => return Ok(()),
+                Err(_) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(PluginError::Runtime(format!(
+                            "plugin '{}' socket '{}' did not become ready within {:?}",
+                            spec.name,
+                            spec.sock_path.display(),
+                            spec.ready_timeout
+                        )));
+                    }
+                    let sleep_for = POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+                    tokio::time::sleep(sleep_for).await;
+                }
+            }
         }
     }
 
@@ -199,7 +247,9 @@ mod unix_impl {
             }
             backoff = (backoff.saturating_mul(2)).min(spec.restart_backoff_max);
         }
-        let _ = fs::remove_file(&spec.sock_path);
+        if !spec.role.host_binds_socket() {
+            let _ = fs::remove_file(&spec.sock_path);
+        }
     }
 }
 

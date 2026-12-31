@@ -76,6 +76,7 @@ impl PluginFetcher {
         keyring: TrustedKeyring,
         core_version: impl Into<String>,
     ) -> Self {
+        let _ = transport_tls::install_default_crypto_provider();
         let timeout = Duration::from_secs(60);
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
