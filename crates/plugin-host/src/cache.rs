@@ -1,14 +1,24 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use crate::PluginError;
+use crate::manifest::{MAX_PLUGIN_BINARY_BYTES, validate_safe_segment};
 use crate::verify::verify_sha256;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_tmp_path(parent: &Path, prefix: &str) -> PathBuf {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{prefix}.tmp.{}.{seq}", std::process::id()))
+}
 
 /// Lockfile metadata persisted at `<cache-dir>/manifest.lock.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,7 +37,6 @@ pub struct InstalledPlugin {
     pub sha256: String,
 }
 
-const SYNC_LOCK_STALE_SECS: u64 = 600;
 const SYNC_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const SYNC_LOCK_MAX_WAIT: Duration = Duration::from_secs(10);
 
@@ -37,35 +46,37 @@ struct SyncLockPayload {
     ts: u64,
 }
 
-/// Cross-process exclusive lock guard backed by `<cache-dir>/.sync.lock`.
+/// Cross-process exclusive lock guard backed by OS `flock` on `<cache-dir>/.sync.lock`.
+///
+/// Releasing the lock happens automatically when `_file` is dropped or the process exits,
+/// eliminating stale-lock TOCTOU races and accidental unlink of another holder's lock file.
 pub struct SyncLock {
-    path: PathBuf,
+    _file: File,
 }
 
 impl SyncLock {
     pub fn acquire(cache_dir: &Path) -> Result<Self, PluginError> {
-        Self::acquire_with_options(
-            cache_dir,
-            SYNC_LOCK_MAX_WAIT,
-            SYNC_LOCK_POLL_INTERVAL,
-            Duration::from_secs(SYNC_LOCK_STALE_SECS),
-        )
+        Self::acquire_with_options(cache_dir, SYNC_LOCK_MAX_WAIT, SYNC_LOCK_POLL_INTERVAL)
     }
 
     fn acquire_with_options(
         cache_dir: &Path,
         max_wait: Duration,
         poll_interval: Duration,
-        stale_after: Duration,
     ) -> Result<Self, PluginError> {
         fs::create_dir_all(cache_dir)?;
         let path = cache_dir.join(".sync.lock");
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
         let start = Instant::now();
-        let mut stale_retries = 0u32;
 
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
+            match file.try_lock() {
+                Ok(()) => {
                     let ts = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
@@ -75,20 +86,14 @@ impl SyncLock {
                         ts,
                     };
                     if let Ok(bytes) = serde_json::to_vec(&payload) {
+                        let _ = file.set_len(0);
+                        let _ = io::Seek::rewind(&mut file);
                         let _ = file.write_all(&bytes);
                         let _ = file.sync_all();
                     }
-                    return Ok(Self { path });
+                    return Ok(Self { _file: file });
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if is_lock_stale(&path, stale_after) && stale_retries < 8 {
-                        stale_retries += 1;
-                        match fs::remove_file(&path) {
-                            Ok(()) => continue,
-                            Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => continue,
-                            Err(rm_err) => return Err(PluginError::Io(rm_err)),
-                        }
-                    }
+                Err(TryLockError::WouldBlock) => {
                     let elapsed = start.elapsed();
                     if elapsed >= max_wait {
                         return Err(PluginError::CacheLocked(path));
@@ -96,37 +101,9 @@ impl SyncLock {
                     let sleep_for = poll_interval.min(max_wait.saturating_sub(elapsed));
                     std::thread::sleep(sleep_for);
                 }
-                Err(e) => return Err(PluginError::Io(e)),
+                Err(TryLockError::Error(e)) => return Err(PluginError::Io(e)),
             }
         }
-    }
-}
-
-fn is_lock_stale(path: &Path, stale_after: Duration) -> bool {
-    if let Ok(meta) = fs::metadata(path)
-        && let Ok(modified) = meta.modified()
-        && let Ok(age) = SystemTime::now().duration_since(modified)
-        && age > stale_after
-    {
-        return true;
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(bytes) = fs::read(path)
-            && let Ok(payload) = serde_json::from_slice::<SyncLockPayload>(&bytes)
-            && !Path::new(&format!("/proc/{}", payload.pid)).exists()
-        {
-            return true;
-        }
-    }
-
-    false
-}
-
-impl Drop for SyncLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -155,6 +132,19 @@ impl PluginCache {
             .join("plugin.bin")
     }
 
+    /// Validates `name`, `version`, and `target` segments against traversal before building the path.
+    pub fn checked_binary_path(
+        &self,
+        name: &str,
+        version: &str,
+        target: &str,
+    ) -> Result<PathBuf, PluginError> {
+        validate_safe_segment(name, "plugin name")?;
+        validate_safe_segment(version, "plugin version")?;
+        validate_safe_segment(target, "target triple")?;
+        Ok(self.binary_path(name, version, target))
+    }
+
     pub fn lock_path(&self) -> PathBuf {
         self.root.join("manifest.lock.json")
     }
@@ -175,15 +165,14 @@ impl PluginCache {
     pub fn write_lock(&self, lock: &ManifestLock) -> Result<(), PluginError> {
         fs::create_dir_all(&self.root)?;
         let bytes = serde_json::to_vec_pretty(lock)?;
-        let tmp = self
-            .root
-            .join(format!(".manifest.lock.tmp.{}", std::process::id()));
+        let tmp = unique_tmp_path(&self.root, "manifest.lock");
         write_all_sync(&tmp, &bytes)?;
         fs::rename(&tmp, self.lock_path())?;
         Ok(())
     }
 
     /// Returns `Ok(true)` if the cached binary exists and matches `expected_sha256`.
+    /// Streams in 64 KiB chunks to avoid loading the entire binary into memory.
     pub fn verify_cached(
         &self,
         name: &str,
@@ -191,13 +180,33 @@ impl PluginCache {
         target: &str,
         expected_sha256: &str,
     ) -> Result<bool, PluginError> {
-        let path = self.binary_path(name, version, target);
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
+        let path = self.checked_binary_path(name, version, target)?;
+        let mut file = match File::open(&path) {
+            Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(PluginError::Io(e)),
         };
-        verify_sha256(name, &bytes, expected_sha256)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(chunk) = buf.get(..n) {
+                hasher.update(chunk);
+            }
+        }
+        let actual = hex::encode(hasher.finalize());
+        let expected = expected_sha256.trim().to_ascii_lowercase();
+        let eq = actual.as_bytes().ct_eq(expected.as_bytes());
+        if !bool::from(eq) {
+            return Err(PluginError::ChecksumMismatch {
+                name: name.to_owned(),
+                expected,
+                actual,
+            });
+        }
         Ok(true)
     }
 
@@ -211,7 +220,7 @@ impl PluginCache {
         bytes: &[u8],
     ) -> Result<PathBuf, PluginError> {
         verify_sha256(name, bytes, expected_sha256)?;
-        let dest = self.binary_path(name, version, target);
+        let dest = self.checked_binary_path(name, version, target)?;
         let Some(parent) = dest.parent() else {
             return Err(PluginError::Runtime(format!(
                 "invalid cache path: {}",
@@ -219,15 +228,15 @@ impl PluginCache {
             )));
         };
         fs::create_dir_all(parent)?;
-        let tmp = parent.join(format!(".plugin.bin.tmp.{}", std::process::id()));
+        let tmp = unique_tmp_path(parent, "plugin.bin");
         write_all_sync(&tmp, bytes)?;
         set_executable(&tmp)?;
         fs::rename(&tmp, &dest)?;
         Ok(dest)
     }
 
-    /// Streams from `reader` into a temp file while computing SHA-256, verifies digest,
-    /// sets `0755` on Unix, and atomically renames into place.
+    /// Streams from `reader` into a temp file while computing SHA-256, enforcing
+    /// `MAX_PLUGIN_BINARY_BYTES`, setting `0755` on Unix, and atomically renaming into place.
     pub fn write_reader_atomic<R: io::Read>(
         &self,
         name: &str,
@@ -236,7 +245,31 @@ impl PluginCache {
         expected_sha256: &str,
         reader: &mut R,
     ) -> Result<PathBuf, PluginError> {
-        let dest = self.binary_path(name, version, target);
+        self.write_reader_atomic_with_limit(
+            name,
+            version,
+            target,
+            expected_sha256,
+            MAX_PLUGIN_BINARY_BYTES,
+            None,
+            reader,
+        )
+    }
+
+    /// Bounded variant of [`Self::write_reader_atomic`] that aborts and removes the temp file
+    /// as soon as more than `max_bytes` are read or if `expected_size` does not match at EOF.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_reader_atomic_with_limit<R: io::Read>(
+        &self,
+        name: &str,
+        version: &str,
+        target: &str,
+        expected_sha256: &str,
+        max_bytes: u64,
+        expected_size: Option<u64>,
+        reader: &mut R,
+    ) -> Result<PathBuf, PluginError> {
+        let dest = self.checked_binary_path(name, version, target)?;
         let Some(parent) = dest.parent() else {
             return Err(PluginError::Runtime(format!(
                 "invalid cache path: {}",
@@ -244,11 +277,12 @@ impl PluginCache {
             )));
         };
         fs::create_dir_all(parent)?;
-        let tmp = parent.join(format!(".plugin.bin.tmp.{}", std::process::id()));
+        let tmp = unique_tmp_path(parent, "plugin.bin");
 
         let mut file = File::create(&tmp)?;
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
+        let mut total_read = 0u64;
         loop {
             let n = match reader.read(&mut buf) {
                 Ok(n) => n,
@@ -260,6 +294,13 @@ impl PluginCache {
             if n == 0 {
                 break;
             }
+            total_read = total_read.saturating_add(n as u64);
+            if total_read > max_bytes {
+                let _ = fs::remove_file(&tmp);
+                return Err(PluginError::Runtime(format!(
+                    "plugin '{name}' download exceeded maximum allowed size ({max_bytes} bytes)"
+                )));
+            }
             if let Some(chunk) = buf.get(..n) {
                 hasher.update(chunk);
                 if let Err(e) = file.write_all(chunk) {
@@ -267,6 +308,14 @@ impl PluginCache {
                     return Err(PluginError::Io(e));
                 }
             }
+        }
+        if let Some(want) = expected_size
+            && total_read != want
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(PluginError::Runtime(format!(
+                "plugin '{name}' size mismatch: expected {want} bytes, got {total_read} bytes"
+            )));
         }
         if let Err(e) = file.sync_all() {
             let _ = fs::remove_file(&tmp);
@@ -276,7 +325,8 @@ impl PluginCache {
 
         let actual = hex::encode(hasher.finalize());
         let expected = expected_sha256.trim().to_ascii_lowercase();
-        if actual != expected {
+        let eq = actual.as_bytes().ct_eq(expected.as_bytes());
+        if !bool::from(eq) {
             let _ = fs::remove_file(&tmp);
             return Err(PluginError::ChecksumMismatch {
                 name: name.to_owned(),
@@ -298,6 +348,7 @@ impl PluginCache {
 
     /// Removes cached plugin directories not listed in `manifest.lock.json`.
     pub fn clean_unused(&self) -> Result<usize, PluginError> {
+        let _lock = self.acquire_sync_lock()?;
         let lock = self.read_lock()?.unwrap_or_default();
         let entries = match fs::read_dir(&self.root) {
             Ok(e) => e,
@@ -412,7 +463,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sync_lock_writes_json_payload_and_recovers_stale_mtime() {
+    fn sync_lock_uses_flock_and_writes_json_payload() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let lock_path = dir.path().join(".sync.lock");
 
@@ -429,13 +480,12 @@ mod tests {
             dir.path(),
             Duration::from_millis(60),
             Duration::from_millis(20),
-            Duration::from_secs(600),
         );
         assert!(matches!(err, Err(PluginError::CacheLocked(_))));
         drop(lock);
 
-        // Simulate stale lock file older than 600s.
-        let stale_file = File::create(&lock_path).unwrap_or_else(|e| panic!("{e}"));
+        // Once released, an existing lock file (even with stale mtime) is immediately re-acquirable.
+        let stale_file = File::open(&lock_path).unwrap_or_else(|e| panic!("{e}"));
         let stale_time = SystemTime::now() - Duration::from_secs(650);
         stale_file
             .set_modified(stale_time)
@@ -446,7 +496,6 @@ mod tests {
             dir.path(),
             Duration::from_millis(60),
             Duration::from_millis(20),
-            Duration::from_secs(600),
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let raw2 = fs::read(&lock_path).unwrap_or_else(|e| panic!("{e}"));
@@ -454,6 +503,60 @@ mod tests {
             serde_json::from_slice(&raw2).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(payload2.pid, std::process::id());
         drop(recovered);
+    }
+
+    #[test]
+    fn write_reader_atomic_enforces_size_limit_and_cleans_tmp() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let cache = PluginCache::new(dir.path().to_path_buf());
+        let data = vec![b'A'; 2048];
+        let digest = crate::verify::sha256_hex(&data);
+        let mut cursor = io::Cursor::new(&data);
+
+        let res = cache.write_reader_atomic_with_limit(
+            "plugin-test",
+            "0.1.0",
+            "x86_64-unknown-linux-musl",
+            &digest,
+            1024,
+            None,
+            &mut cursor,
+        );
+        assert!(res.is_err());
+        let parent = dir
+            .path()
+            .join("plugin-test")
+            .join("0.1.0")
+            .join("x86_64-unknown-linux-musl");
+        let leftovers: Vec<_> = fs::read_dir(&parent)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .filter_map(Result::ok)
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn checked_binary_path_rejects_traversal() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let cache = PluginCache::new(dir.path().to_path_buf());
+        assert!(
+            cache
+                .checked_binary_path("../evil", "0.1.0", "x86_64-unknown-linux-musl")
+                .is_err()
+        );
+        assert!(
+            cache
+                .checked_binary_path("plugin-ok", "..", "x86_64-unknown-linux-musl")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn unique_tmp_paths_never_collide() {
+        let p = Path::new("/tmp");
+        let a = unique_tmp_path(p, "plugin.bin");
+        let b = unique_tmp_path(p, "plugin.bin");
+        assert_ne!(a, b);
     }
 
     #[test]

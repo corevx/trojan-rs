@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{RwLock, Semaphore};
 
 const MAX_UDS_LINE_BYTES: u64 = 64 * 1024;
+const MAX_HTTP_HDR_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_SCRAPES: usize = 64;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -83,14 +84,37 @@ fn is_metrics_path(req_bytes: &[u8]) -> bool {
         return false;
     };
     let mut parts = first_line.split_whitespace();
-    let Some(_method) = parts.next() else {
+    let Some(method) = parts.next() else {
         return false;
     };
+    if method != "GET" {
+        return false;
+    }
     let Some(raw_path) = parts.next() else {
         return false;
     };
     let path = raw_path.split('?').next().unwrap_or(raw_path);
     path == "/metrics"
+}
+
+async fn read_http_request_head(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        if let Some(chunk) = tmp.get(..n) {
+            buf.extend_from_slice(chunk);
+        }
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Some(buf);
+        }
+        if buf.len() > MAX_HTTP_HDR_BYTES {
+            return None;
+        }
+    }
 }
 
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
@@ -113,15 +137,58 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 }
 
 #[cfg(unix)]
+const fn max_sun_path_len() -> usize {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        103
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    {
+        107
+    }
+}
+
+#[cfg(unix)]
 fn bind_private_uds(
     sock_path: &std::path::Path,
 ) -> Result<tokio::net::UnixListener, Box<dyn std::error::Error + Send + Sync>> {
     use std::os::unix::fs::PermissionsExt;
 
+    let max_len = max_sun_path_len();
+    let path_len = sock_path.as_os_str().as_encoded_bytes().len();
+    if path_len > max_len {
+        return Err(format!(
+            "socket path '{}' exceeds SUN_LEN limit ({path_len} > {max_len} bytes)",
+            sock_path.display()
+        )
+        .into());
+    }
     if let Some(parent) = sock_path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
+        let meta = std::fs::symlink_metadata(parent)?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(format!(
+                "socket parent '{}' must be a real directory (not a symlink)",
+                parent.display()
+            )
+            .into());
+        }
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
     let _ = std::fs::remove_file(sock_path);
@@ -207,15 +274,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let snap = Arc::clone(&snapshot);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let mut req_buf = [0u8; 4096];
-                    let Ok(Ok(n)) = tokio::time::timeout(HTTP_IO_TIMEOUT, stream.read(&mut req_buf)).await else {
+                    let Ok(Some(req_buf)) =
+                        tokio::time::timeout(HTTP_IO_TIMEOUT, read_http_request_head(&mut stream))
+                            .await
+                    else {
                         return;
                     };
-                    if n == 0 {
-                        return;
-                    }
-                    let req_slice = req_buf.get(..n).unwrap_or_default();
-                    let resp = if is_metrics_path(req_slice) {
+                    let resp = if is_metrics_path(&req_buf) {
                         let body = snap.read().await.render_prometheus();
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -244,6 +309,8 @@ mod tests {
     fn metrics_path_validation() {
         assert!(is_metrics_path(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"));
         assert!(is_metrics_path(b"GET /metrics?format=prom HTTP/1.1\r\n\r\n"));
+        assert!(!is_metrics_path(b"POST /metrics HTTP/1.1\r\n\r\n"));
+        assert!(!is_metrics_path(b"DELETE /metrics HTTP/1.1\r\n\r\n"));
         assert!(!is_metrics_path(b"GET / HTTP/1.1\r\n\r\n"));
         assert!(!is_metrics_path(b"GET /metrics/extra HTTP/1.1\r\n\r\n"));
         assert!(!is_metrics_path(b"GET /healthz HTTP/1.1\r\n\r\n"));

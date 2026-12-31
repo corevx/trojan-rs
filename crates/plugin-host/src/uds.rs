@@ -49,13 +49,49 @@ pub fn ensure_runtime_dir(_dir: &Path) -> Result<(), PluginError> {
     Err(PluginError::UnsupportedPlatform("windows"))
 }
 
+#[cfg(unix)]
+const fn max_sun_path_len() -> usize {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        103
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    {
+        107
+    }
+}
+
 /// Binds a Unix Domain Socket at `path` with mode `0600`, removing any stale socket file first.
 #[cfg(unix)]
 pub fn bind_plugin_socket(path: &Path) -> Result<tokio::net::UnixListener, PluginError> {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    if let Some(parent) = path.parent() {
+    let max_len = max_sun_path_len();
+    let path_len = path.as_os_str().as_encoded_bytes().len();
+    if path_len > max_len {
+        return Err(PluginError::Runtime(format!(
+            "socket path '{}' exceeds platform SUN_LEN limit ({path_len} > {max_len} bytes)",
+            path.display()
+        )));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         ensure_runtime_dir(parent)?;
     }
     match fs::remove_file(path) {

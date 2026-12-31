@@ -27,6 +27,9 @@ struct HttpUpgradeConfig {
     path: String,
     #[serde(default)]
     sock_path: Option<String>,
+    /// Optional origin address (`host:port`) to transparently replay non-upgrade HTTP requests.
+    #[serde(default)]
+    fallback_addr: Option<String>,
 }
 
 fn default_listen() -> String {
@@ -37,34 +40,71 @@ fn default_path() -> String {
     "/upgrade".to_owned()
 }
 
-fn is_valid_upgrade_request(hdr_str: &str, expected_path: &str) -> bool {
-    let first_line = hdr_str.lines().next().unwrap_or("");
-    let req_path = first_line.split_whitespace().nth(1).unwrap_or("");
-    let path_ok = req_path.split('?').next() == Some(expected_path);
-    if !path_ok {
-        return false;
+fn sanitize_host_sni(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next()?.trim()
+    } else {
+        trimmed.split(':').next()?.trim()
+    };
+    if host.is_empty() || host.len() > 255 || host.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(host.to_owned())
+}
+
+/// Validates an HTTP/1.1 Upgrade request and returns `Some(optional_sni_host)` when valid.
+fn parse_upgrade_request(hdr_str: &str, expected_path: &str) -> Option<Option<String>> {
+    let first_line = hdr_str.lines().next()?;
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?;
+    let req_path = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if method != "GET" || version != "HTTP/1.1" {
+        return None;
+    }
+    if req_path.split('?').next() != Some(expected_path) {
+        return None;
     }
 
     let mut has_upgrade = false;
     let mut has_connection_upgrade = false;
+    let mut host_sni: Option<String> = None;
     for line in hdr_str.lines().skip(1) {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
-        if name.trim().eq_ignore_ascii_case("upgrade") {
-            let val_lower = value.to_ascii_lowercase();
-            if val_lower.contains("websocket") || val_lower.contains("httpupgrade") {
+        let key = name.trim();
+        if key.eq_ignore_ascii_case("upgrade") {
+            if value.split(',').any(|tok| {
+                let t = tok.trim();
+                t.eq_ignore_ascii_case("websocket") || t.eq_ignore_ascii_case("httpupgrade")
+            }) {
                 has_upgrade = true;
             }
-        } else if name.trim().eq_ignore_ascii_case("connection")
-            && value
+        } else if key.eq_ignore_ascii_case("connection") {
+            if value
                 .split(',')
                 .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
-        {
-            has_connection_upgrade = true;
+            {
+                has_connection_upgrade = true;
+            }
+        } else if key.eq_ignore_ascii_case("host") && host_sni.is_none() {
+            host_sni = sanitize_host_sni(value);
         }
     }
-    has_upgrade && has_connection_upgrade
+    (has_upgrade && has_connection_upgrade).then_some(host_sni)
+}
+
+#[cfg(test)]
+fn is_valid_upgrade_request(hdr_str: &str, expected_path: &str) -> bool {
+    parse_upgrade_request(hdr_str, expected_path).is_some()
 }
 
 async fn read_upgrade_header(
@@ -95,6 +135,7 @@ async fn handle_upgrade_conn(
     peer: SocketAddr,
     expected_path: String,
     sock_path: PathBuf,
+    fallback_addr: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Read HTTP/1.1 upgrade request header up to \r\n\r\n.
     let (buf, header_end) = tokio::time::timeout(HEADER_READ_TIMEOUT, read_upgrade_header(&mut client))
@@ -103,12 +144,21 @@ async fn handle_upgrade_conn(
 
     let (hdr_bytes, preread) = buf.split_at(header_end);
     let hdr_str = std::str::from_utf8(hdr_bytes)?;
-    if !is_valid_upgrade_request(hdr_str, &expected_path) {
+    let Some(host_sni) = parse_upgrade_request(hdr_str, &expected_path) else {
+        if let Some(ref addr) = fallback_addr {
+            let mut origin = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+                .await
+                .map_err(|_| "fallback origin connect timed out")??;
+            origin.write_all(&buf).await?;
+            origin.flush().await?;
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut origin).await;
+            return Ok(());
+        }
         let _ = client
             .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
         return Err("invalid HTTP upgrade request".into());
-    }
+    };
 
     #[cfg(unix)]
     {
@@ -118,7 +168,7 @@ async fn handle_upgrade_conn(
                 .map_err(|_| "upstream UDS connect timed out")??;
         let meta = ConnMeta {
             peer_addr: peer,
-            sni: None,
+            sni: host_sni,
         };
         meta.write_to(&mut upstream).await?;
         if !preread.is_empty() {
@@ -153,6 +203,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             listen: default_listen(),
             path: default_path(),
             sock_path: None,
+            fallback_addr: None,
         }
     } else {
         serde_json::from_str(cfg_line.trim())?
@@ -197,9 +248,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let Ok((stream, peer)) = res else { break };
                 let sock = sock_path.clone();
                 let path = cfg.path.clone();
+                let fallback = cfg.fallback_addr.clone();
                 join_set.spawn(async move {
                     let _permit = permit;
-                    let _ = handle_upgrade_conn(stream, peer, path, sock).await;
+                    let _ = handle_upgrade_conn(stream, peer, path, sock, fallback).await;
                 });
             }
         }
@@ -241,5 +293,23 @@ mod tests {
 
         let missing_upgrade = "GET /upgrade HTTP/1.1\r\nConnection: Upgrade\r\n\r\n";
         assert!(!is_valid_upgrade_request(missing_upgrade, "/upgrade"));
+
+        let post_method = "POST /upgrade HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: httpupgrade\r\n\r\n";
+        assert!(!is_valid_upgrade_request(post_method, "/upgrade"));
+
+        let http10 = "GET /upgrade HTTP/1.0\r\nConnection: Upgrade\r\nUpgrade: httpupgrade\r\n\r\n";
+        assert!(!is_valid_upgrade_request(http10, "/upgrade"));
+
+        let substr_upgrade = "GET /upgrade HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: not-websocket-v2\r\n\r\n";
+        assert!(!is_valid_upgrade_request(substr_upgrade, "/upgrade"));
+    }
+
+    #[test]
+    fn parse_upgrade_extracts_host_sni() {
+        let req = "GET /upgrade HTTP/1.1\r\nHost: edge.example.com:8443\r\nConnection: Upgrade\r\nUpgrade: httpupgrade\r\n\r\n";
+        assert_eq!(
+            parse_upgrade_request(req, "/upgrade"),
+            Some(Some("edge.example.com".to_owned()))
+        );
     }
 }

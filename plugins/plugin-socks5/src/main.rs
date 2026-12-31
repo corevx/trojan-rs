@@ -42,6 +42,11 @@ async fn socks5_handshake(
     }
     let mut methods = vec![0u8; usize::from(nmethods)];
     client.read_exact(&mut methods).await?;
+    if !methods.contains(&0x00) {
+        let _ = client.write_all(&[0x05, 0xFF]).await;
+        let _ = client.flush().await;
+        return Err("client does not offer SOCKS5 NO AUTH (0x00)".into());
+    }
     // Reply: NO AUTH (0x00)
     client.write_all(&[0x05, 0x00]).await?;
     client.flush().await?;
@@ -67,6 +72,12 @@ async fn socks5_handshake(
             let mut len = [0u8; 1];
             client.read_exact(&mut len).await?;
             let [dlen] = len;
+            if dlen == 0 {
+                let _ = client
+                    .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+                return Err("empty SOCKS5 domain name".into());
+            }
             let mut dom = vec![0u8; usize::from(dlen)];
             client.read_exact(&mut dom).await?;
             Address::Domain(String::from_utf8(dom)?)
@@ -169,6 +180,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .ok_or("missing TROJAN_PLUGIN_SOCK")?;
     let sock_path = PathBuf::from(sock_path);
     let listen_addr: SocketAddr = cfg.listen.parse()?;
+    if !listen_addr.ip().is_loopback() {
+        eprintln!(
+            "warning: plugin-socks5 listening on non-loopback address {listen_addr} without authentication"
+        );
+    }
     let listener = TcpListener::bind(listen_addr).await?;
     let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     let mut join_set = JoinSet::new();
@@ -267,6 +283,55 @@ mod tests {
             assert_eq!(target.port, 443);
             assert!(matches!(target.addr, Address::Ipv4(ip) if ip == std::net::Ipv4Addr::LOCALHOST));
         }
+        let _ = client_task.await;
+    }
+
+    #[tokio::test]
+    async fn socks5_handshake_rejects_missing_no_auth_method() {
+        let listener = TcpListener::bind("127.0.0.1:0").await;
+        assert!(listener.is_ok());
+        let Ok(listener) = listener else { return };
+        let Ok(addr) = listener.local_addr() else { return };
+
+        let client_task = tokio::spawn(async move {
+            if let Ok(mut s) = TcpStream::connect(addr).await {
+                // Only USER/PASS (0x02), no NO AUTH (0x00).
+                let _ = s.write_all(&[0x05, 0x01, 0x02]).await;
+                let mut reply = [0u8; 2];
+                let _ = s.read_exact(&mut reply).await;
+                assert_eq!(reply, [0x05, 0xFF]);
+            }
+        });
+
+        let Ok((mut server, _)) = listener.accept().await else { return };
+        let res = socks5_handshake(&mut server).await;
+        assert!(res.is_err());
+        let _ = client_task.await;
+    }
+
+    #[tokio::test]
+    async fn socks5_handshake_rejects_empty_domain() {
+        let listener = TcpListener::bind("127.0.0.1:0").await;
+        assert!(listener.is_ok());
+        let Ok(listener) = listener else { return };
+        let Ok(addr) = listener.local_addr() else { return };
+
+        let client_task = tokio::spawn(async move {
+            if let Ok(mut s) = TcpStream::connect(addr).await {
+                let _ = s.write_all(&[0x05, 0x01, 0x00]).await;
+                let mut reply = [0u8; 2];
+                let _ = s.read_exact(&mut reply).await;
+                assert_eq!(reply, [0x05, 0x00]);
+                // CONNECT domain with length 0.
+                let _ = s
+                    .write_all(&[0x05, 0x01, 0x00, 0x03, 0x00, 0x01, 0xbb])
+                    .await;
+            }
+        });
+
+        let Ok((mut server, _)) = listener.accept().await else { return };
+        let res = socks5_handshake(&mut server).await;
+        assert!(res.is_err());
         let _ = client_task.await;
     }
 }

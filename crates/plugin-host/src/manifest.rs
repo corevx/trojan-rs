@@ -1,8 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::PluginError;
+
+/// Hard upper bound on a single downloaded plugin binary (64 MiB).
+pub const MAX_PLUGIN_BINARY_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Rust target triples supported by `.github/workflows/release.yml`.
 pub const SUPPORTED_TARGETS: &[&str] = &[
@@ -115,6 +118,9 @@ pub struct PluginPlatformAsset {
     pub asset: String,
     /// Lowercase hex-encoded SHA-256 digest of the bare binary.
     pub sha256: String,
+    /// Optional signed exact binary byte length.
+    #[serde(default)]
+    pub size: Option<u64>,
 }
 
 /// Metadata for one official external plugin.
@@ -137,6 +143,12 @@ pub struct PluginManifest {
     pub manifest_epoch: u64,
     #[serde(default)]
     pub generated_at: Option<String>,
+    /// Optional RFC 3339 UTC expiration timestamp (`YYYY-MM-DDTHH:MM:SSZ`) to bound freeze attacks.
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    /// Optional repository slug (`owner/repo`) binding the manifest to its source domain.
+    #[serde(default)]
+    pub repo: Option<String>,
     pub plugins: Vec<PluginEntry>,
 }
 
@@ -148,15 +160,36 @@ impl PluginManifest {
         Ok(manifest)
     }
 
-    /// Validates names, versions, asset paths, SHA-256 hex format, and target triples.
+    /// Validates names, uniqueness, versions, asset paths, SHA-256 hex format, sizes, and target triples.
     pub fn validate(&self) -> Result<(), PluginError> {
         if self.manifest_epoch == 0 {
             return Err(PluginError::InvalidManifest(
                 "manifest_epoch must be >= 1".to_owned(),
             ));
         }
+        if let Some(repo) = &self.repo {
+            let trimmed = repo.trim();
+            if trimmed.is_empty()
+                || trimmed.contains("://")
+                || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+            {
+                return Err(PluginError::InvalidManifest(format!(
+                    "invalid manifest repo identifier: '{repo}'"
+                )));
+            }
+        }
+        if let Some(exp) = &self.expires_at {
+            let _ = parse_rfc3339_utc_secs(exp)?;
+        }
+        let mut seen_names = HashSet::with_capacity(self.plugins.len());
         for plugin in &self.plugins {
             validate_safe_segment(&plugin.name, "plugin name")?;
+            if !seen_names.insert(plugin.name.as_str()) {
+                return Err(PluginError::InvalidManifest(format!(
+                    "duplicate plugin entry name '{}'",
+                    plugin.name
+                )));
+            }
             validate_safe_segment(&plugin.version, "plugin version")?;
             let _ = parse_semver(&plugin.min_core_version)?;
             if plugin.assets.is_empty() {
@@ -192,6 +225,27 @@ impl PluginManifest {
                         plugin.name
                     )));
                 }
+                if let Some(size) = asset.size
+                    && (size == 0 || size > MAX_PLUGIN_BINARY_BYTES)
+                {
+                    return Err(PluginError::InvalidManifest(format!(
+                        "plugin '{}' target '{target}' declares invalid size {size} (must be 1..={MAX_PLUGIN_BINARY_BYTES})",
+                        plugin.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects manifests whose signed `expires_at` timestamp is earlier than `now_unix_secs`.
+    pub fn check_not_expired(&self, now_unix_secs: u64) -> Result<(), PluginError> {
+        if let Some(exp) = &self.expires_at {
+            let exp_secs = parse_rfc3339_utc_secs(exp)?;
+            if now_unix_secs > exp_secs {
+                return Err(PluginError::InvalidManifest(format!(
+                    "manifest expired at '{exp}'"
+                )));
             }
         }
         Ok(())
@@ -203,7 +257,7 @@ impl PluginManifest {
     }
 }
 
-fn validate_safe_segment(value: &str, label: &str) -> Result<(), PluginError> {
+pub(crate) fn validate_safe_segment(value: &str, label: &str) -> Result<(), PluginError> {
     if value.is_empty() || value == "." || value == ".." {
         return Err(PluginError::InvalidManifest(format!(
             "invalid {label}: '{value}'"
@@ -264,4 +318,122 @@ pub fn is_core_compatible(running_core: &str, required_min_core: &str) -> Result
         });
     }
     Ok(())
+}
+
+/// Parses a UTC RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into Unix epoch seconds.
+pub(crate) fn parse_rfc3339_utc_secs(raw: &str) -> Result<u64, PluginError> {
+    let s = raw.trim();
+    let invalid = || PluginError::InvalidManifest(format!("invalid RFC3339 UTC timestamp '{raw}'"));
+    let body = s.strip_suffix('Z').ok_or_else(invalid)?;
+    let (date, time) = body.split_once('T').ok_or_else(invalid)?;
+    let mut d = date.split('-');
+    let year: i64 = d.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+    let month: u32 = d.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+    let day: u32 = d.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1970 {
+        return Err(invalid());
+    }
+    let mut t = time.split(':');
+    let hour: u64 = t.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+    let min: u64 = t.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+    let sec_str = t.next().ok_or_else(invalid)?;
+    let sec_whole = sec_str.split('.').next().unwrap_or(sec_str);
+    let sec: u64 = sec_whole.parse().map_err(|_| invalid())?;
+    if t.next().is_some() || hour >= 24 || min >= 60 || sec >= 60 {
+        return Err(invalid());
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return Err(invalid());
+    }
+    Ok((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+/// Howard Hinnant's civil-from-days inverse: days since 1970-01-01.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let y = year - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_duplicate_plugin_names() {
+        let manifest = PluginManifest {
+            manifest_epoch: 1,
+            generated_at: None,
+            expires_at: None,
+            repo: None,
+            plugins: vec![
+                PluginEntry {
+                    name: "plugin-socks5".to_owned(),
+                    version: "0.1.0".to_owned(),
+                    role: PluginRole::LocalInbound,
+                    min_core_version: "0.1.0".to_owned(),
+                    payload_mode: None,
+                    assets: BTreeMap::from([(
+                        "x86_64-unknown-linux-musl".to_owned(),
+                        PluginPlatformAsset {
+                            asset: "plugin-socks5-linux".to_owned(),
+                            sha256: "a".repeat(64),
+                            size: Some(1024),
+                        },
+                    )]),
+                },
+                PluginEntry {
+                    name: "plugin-socks5".to_owned(),
+                    version: "0.2.0".to_owned(),
+                    role: PluginRole::LocalInbound,
+                    min_core_version: "0.1.0".to_owned(),
+                    payload_mode: None,
+                    assets: BTreeMap::from([(
+                        "x86_64-unknown-linux-musl".to_owned(),
+                        PluginPlatformAsset {
+                            asset: "plugin-socks5-linux-2".to_owned(),
+                            sha256: "b".repeat(64),
+                            size: Some(2048),
+                        },
+                    )]),
+                },
+            ],
+        };
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn check_expires_at_rejects_expired_manifest() {
+        let manifest = PluginManifest {
+            manifest_epoch: 1,
+            generated_at: None,
+            expires_at: Some("2026-01-01T00:00:00Z".to_owned()),
+            repo: Some("toimc/trojan-rs".to_owned()),
+            plugins: vec![PluginEntry {
+                name: "plugin-socks5".to_owned(),
+                version: "0.1.0".to_owned(),
+                role: PluginRole::LocalInbound,
+                min_core_version: "0.1.0".to_owned(),
+                payload_mode: None,
+                assets: BTreeMap::from([(
+                    "x86_64-unknown-linux-musl".to_owned(),
+                    PluginPlatformAsset {
+                        asset: "plugin-socks5-linux".to_owned(),
+                        sha256: "a".repeat(64),
+                        size: Some(1024),
+                    },
+                )]),
+            }],
+        };
+        assert!(manifest.validate().is_ok());
+        assert!(manifest.check_not_expired(1_767_225_600).is_ok()); // 2026-01-01T00:00:00Z
+        assert!(manifest.check_not_expired(1_767_225_601).is_err());
+    }
 }

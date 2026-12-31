@@ -1,12 +1,15 @@
-use std::time::Duration;
+use std::io::Read;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::PluginError;
 use crate::cache::{InstalledPlugin, ManifestLock, PluginCache};
 use crate::manifest::{
-    ManifestSignatureEnvelope, PluginEntry, PluginManifest, current_target_triple,
-    is_core_compatible,
+    MAX_PLUGIN_BINARY_BYTES, ManifestSignatureEnvelope, PluginEntry, PluginManifest,
+    current_target_triple, is_core_compatible,
 };
 use crate::verify::{TrustedKeyring, check_anti_rollback};
+
+const MAX_FETCH_REDIRECTS: usize = 5;
 
 /// Default GitHub repository slug hosting official plugin releases.
 pub const DEFAULT_GITHUB_REPO: &str = "toimc/trojan-rs";
@@ -66,6 +69,7 @@ pub struct PluginFetcher {
     core_version: String,
     target: String,
     allow_downgrade: bool,
+    allow_insecure_http: bool,
     timeout: Duration,
     agent: ureq::Agent,
 }
@@ -80,7 +84,8 @@ impl PluginFetcher {
         let timeout = Duration::from_secs(60);
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
-            .max_redirects(5)
+            .max_redirects(0)
+            .http_status_as_error(false)
             .build();
         Self {
             source,
@@ -88,6 +93,7 @@ impl PluginFetcher {
             core_version: core_version.into(),
             target: current_target_triple().to_owned(),
             allow_downgrade: false,
+            allow_insecure_http: false,
             timeout,
             agent: ureq::Agent::new_with_config(config),
         }
@@ -103,11 +109,18 @@ impl PluginFetcher {
         self
     }
 
+    /// Explicitly permits plain `http://` endpoints for non-loopback mirrors (disabled by default).
+    pub fn with_allow_insecure_http(mut self, allow: bool) -> Self {
+        self.allow_insecure_http = allow;
+        self
+    }
+
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
-            .max_redirects(5)
+            .max_redirects(0)
+            .http_status_as_error(false)
             .build();
         self.agent = ureq::Agent::new_with_config(config);
         self
@@ -132,6 +145,23 @@ impl PluginFetcher {
         self.keyring
             .verify_manifest_bytes(&manifest_bytes, &envelope)?;
         let manifest = PluginManifest::parse_and_validate(&manifest_bytes)?;
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        manifest.check_not_expired(now_unix)?;
+        if let Some(manifest_repo) = &manifest.repo {
+            match &self.source {
+                ReleaseSource::GitHubLatest { repo } | ReleaseSource::GitHubTag { repo, .. } => {
+                    if !manifest_repo.trim().eq_ignore_ascii_case(repo.trim_matches('/')) {
+                        return Err(PluginError::InvalidManifest(format!(
+                            "manifest repo '{manifest_repo}' does not match source repo '{repo}'"
+                        )));
+                    }
+                }
+                ReleaseSource::CustomBaseUrl { .. } => {}
+            }
+        }
         check_anti_rollback(manifest.manifest_epoch, locked_epoch, self.allow_downgrade)?;
         Ok(manifest)
     }
@@ -154,6 +184,8 @@ impl PluginFetcher {
             };
             let installed = self.ensure_plugin(cache, entry)?;
             lock_state.installed.insert(name.clone(), installed.clone());
+            // Persist each verified plugin incrementally so partial failures don't orphan files.
+            cache.write_lock(&lock_state)?;
             synced.push(installed);
         }
         lock_state.manifest_epoch = lock_state.manifest_epoch.max(manifest.manifest_epoch);
@@ -177,6 +209,7 @@ impl PluginFetcher {
             lock_state
                 .installed
                 .insert(entry.name.clone(), installed.clone());
+            cache.write_lock(&lock_state)?;
             synced.push(installed);
         }
         lock_state.manifest_epoch = lock_state.manifest_epoch.max(manifest.manifest_epoch);
@@ -202,16 +235,19 @@ impl PluginFetcher {
             .unwrap_or(false);
         if !cached_ok {
             let url = self.source.asset_url(&asset.asset);
-            let mut resp = self.agent.get(&url).call().map_err(|e| PluginError::Fetch {
-                url: url.clone(),
-                message: e.to_string(),
-            })?;
-            let mut reader = resp.body_mut().as_reader();
-            let _path = cache.write_reader_atomic(
+            let mut resp = self.get_response_validated(&url)?;
+            let cap = asset
+                .size
+                .unwrap_or(MAX_PLUGIN_BINARY_BYTES)
+                .min(MAX_PLUGIN_BINARY_BYTES);
+            let mut reader = resp.body_mut().as_reader().take(cap.saturating_add(1));
+            let _path = cache.write_reader_atomic_with_limit(
                 &entry.name,
                 &entry.version,
                 &self.target,
                 &asset.sha256,
+                cap,
+                asset.size,
                 &mut reader,
             )?;
         }
@@ -224,11 +260,60 @@ impl PluginFetcher {
         })
     }
 
+    fn get_response_validated(
+        &self,
+        initial_url: &str,
+    ) -> Result<ureq::http::Response<ureq::Body>, PluginError> {
+        let mut current = initial_url.to_owned();
+        let mut from_https = false;
+        for hop in 0..=MAX_FETCH_REDIRECTS {
+            validate_fetch_url(&current, self.allow_insecure_http, from_https)?;
+            if current.starts_with("https://") {
+                from_https = true;
+            }
+            let resp = self.agent.get(&current).call().map_err(|e| PluginError::Fetch {
+                url: current.clone(),
+                message: e.to_string(),
+            })?;
+            let status = resp.status();
+            if status.is_redirection() {
+                if hop == MAX_FETCH_REDIRECTS {
+                    return Err(PluginError::Fetch {
+                        url: current,
+                        message: format!("exceeded maximum redirect limit ({MAX_FETCH_REDIRECTS})"),
+                    });
+                }
+                let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+                    return Err(PluginError::Fetch {
+                        url: current,
+                        message: "redirect response missing Location header".to_owned(),
+                    });
+                };
+                if !loc.starts_with("https://") && !loc.starts_with("http://") {
+                    return Err(PluginError::Fetch {
+                        url: current,
+                        message: format!("unsupported redirect Location '{loc}'"),
+                    });
+                }
+                current = loc.to_owned();
+                continue;
+            }
+            if !status.is_success() {
+                return Err(PluginError::Fetch {
+                    url: current,
+                    message: format!("HTTP status {status}"),
+                });
+            }
+            return Ok(resp);
+        }
+        Err(PluginError::Fetch {
+            url: initial_url.to_owned(),
+            message: "redirect loop aborted".to_owned(),
+        })
+    }
+
     fn get_bytes(&self, url: &str) -> Result<Vec<u8>, PluginError> {
-        let mut resp = self.agent.get(url).call().map_err(|e| PluginError::Fetch {
-            url: url.to_owned(),
-            message: e.to_string(),
-        })?;
+        let mut resp = self.get_response_validated(url)?;
         resp.body_mut()
             .with_config()
             .limit(4 * 1024 * 1024)
@@ -238,6 +323,47 @@ impl PluginFetcher {
                 message: e.to_string(),
             })
     }
+}
+
+fn validate_fetch_url(
+    url: &str,
+    allow_insecure_http: bool,
+    forbid_downgrade_from_https: bool,
+) -> Result<(), PluginError> {
+    if url.starts_with("https://") {
+        return Ok(());
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        if forbid_downgrade_from_https {
+            return Err(PluginError::Fetch {
+                url: url.to_owned(),
+                message: "refusing HTTPS to HTTP downgrade redirect".to_owned(),
+            });
+        }
+        if allow_insecure_http || is_loopback_authority(rest) {
+            return Ok(());
+        }
+        return Err(PluginError::Fetch {
+            url: url.to_owned(),
+            message: "plain http:// URL rejected (use https:// or loopback host)".to_owned(),
+        });
+    }
+    Err(PluginError::Fetch {
+        url: url.to_owned(),
+        message: "unsupported URL scheme (expected https://)".to_owned(),
+    })
+}
+
+fn is_loopback_authority(after_scheme: &str) -> bool {
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let authority = authority.split('?').next().unwrap_or(authority);
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
 /// Helper to read the lockfile epoch without instantiating a fetcher.

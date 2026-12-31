@@ -1,16 +1,20 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Notify, Semaphore};
 
 const MAX_UDS_LINE_BYTES: u64 = 4096;
+const MAX_CONFIG_LINE_BYTES: u64 = 16 * 1024;
 const MAX_CACHE_ENTRIES: usize = 16_384;
+const MAX_UDS_CONNS: usize = 256;
+const MAX_HTTP_INFLIGHT: usize = 64;
 
 #[derive(Debug, Deserialize)]
 struct AuthHttpConfig {
@@ -20,11 +24,41 @@ struct AuthHttpConfig {
     #[serde(default)]
     fail_open_on_error: bool,
     #[serde(default)]
+    allow_insecure_http: bool,
+    #[serde(default)]
     sock_path: Option<String>,
 }
 
 fn default_cache_ttl_secs() -> u64 {
     30
+}
+
+fn validate_webhook_url(url: &str, allow_insecure_http: bool) -> Result<(), String> {
+    if url.starts_with("https://") {
+        return Ok(());
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        let authority = authority.split('?').next().unwrap_or(authority);
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if let Some(after) = authority.strip_prefix('[') {
+            after.split(']').next().unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        if allow_insecure_http
+            || host.eq_ignore_ascii_case("localhost")
+            || host == "127.0.0.1"
+            || host == "::1"
+        {
+            return Ok(());
+        }
+        return Err(
+            "webhook_url must use https:// (or loopback / explicit allow_insecure_http: true)"
+                .to_owned(),
+        );
+    }
+    Err("webhook_url must start with https:// or http://".to_owned())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -44,28 +78,55 @@ struct CacheEntry {
     expires_at: Instant,
 }
 
-fn cache_insert(
-    map: &mut HashMap<String, CacheEntry>,
-    key: String,
-    entry: CacheEntry,
-    now: Instant,
+/// O(1) amortized bounded FIFO cache avoiding full-table scans under `std::sync::Mutex`.
+#[derive(Default)]
+struct BoundedAuthCache {
+    map: HashMap<String, CacheEntry>,
+    order: VecDeque<String>,
     max_entries: usize,
-) {
-    if max_entries == 0 {
-        return;
-    }
-    if !map.contains_key(&key) && map.len() >= max_entries {
-        map.retain(|_, v| v.expires_at > now);
-        if map.len() >= max_entries
-            && let Some(oldest_key) = map
-                .iter()
-                .min_by_key(|(_, v)| v.expires_at)
-                .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest_key);
+}
+
+impl BoundedAuthCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries,
         }
     }
-    map.insert(key, entry);
+
+    fn get(&self, key: &str, now: Instant) -> Option<bool> {
+        self.map
+            .get(key)
+            .filter(|e| e.expires_at > now)
+            .map(|e| e.allow)
+    }
+
+    fn insert(&mut self, key: String, entry: CacheEntry, now: Instant) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = entry;
+            return;
+        }
+        // First pop expired entries from the FIFO head in O(1) per entry.
+        while self.map.len() >= self.max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old_entry) = self.map.get(&oldest)
+                && old_entry.expires_at <= now
+            {
+                self.map.remove(&oldest);
+                continue;
+            }
+            self.map.remove(&oldest);
+            break;
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, entry);
+    }
 }
 
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
@@ -88,15 +149,58 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 }
 
 #[cfg(unix)]
+const fn max_sun_path_len() -> usize {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        103
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    {
+        107
+    }
+}
+
+#[cfg(unix)]
 fn bind_private_uds(
     sock_path: &std::path::Path,
 ) -> Result<tokio::net::UnixListener, Box<dyn std::error::Error + Send + Sync>> {
     use std::os::unix::fs::PermissionsExt;
 
+    let max_len = max_sun_path_len();
+    let path_len = sock_path.as_os_str().as_encoded_bytes().len();
+    if path_len > max_len {
+        return Err(format!(
+            "socket path '{}' exceeds SUN_LEN limit ({path_len} > {max_len} bytes)",
+            sock_path.display()
+        )
+        .into());
+    }
     if let Some(parent) = sock_path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
+        let meta = std::fs::symlink_metadata(parent)?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(format!(
+                "socket parent '{}' must be a real directory (not a symlink)",
+                parent.display()
+            )
+            .into());
+        }
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
     let _ = std::fs::remove_file(sock_path);
@@ -111,8 +215,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut cfg_line = String::new();
-    let _ = stdin.read_line(&mut cfg_line).await?;
+    let has_cfg = read_bounded_line(&mut stdin, MAX_CONFIG_LINE_BYTES, &mut cfg_line).await?;
+    if !has_cfg {
+        return Err("missing JSON config on stdin".into());
+    }
     let cfg: AuthHttpConfig = serde_json::from_str(cfg_line.trim())?;
+    validate_webhook_url(&cfg.webhook_url, cfg.allow_insecure_http)?;
 
     let sock_path = cfg
         .sock_path
@@ -120,10 +228,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .ok_or("missing TROJAN_PLUGIN_SOCK")?;
     let sock_path = PathBuf::from(sock_path);
     let ttl = Duration::from_secs(cfg.cache_ttl_secs.max(1));
-    let cache: Arc<Mutex<HashMap<String, CacheEntry>>> = Arc::new(Mutex::new(HashMap::new()));
+    let cache: Arc<Mutex<BoundedAuthCache>> =
+        Arc::new(Mutex::new(BoundedAuthCache::new(MAX_CACHE_ENTRIES)));
+    let inflight: Arc<Mutex<HashMap<String, Arc<Notify>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let uds_sem = Arc::new(Semaphore::new(MAX_UDS_CONNS));
+    let http_sem = Arc::new(Semaphore::new(MAX_HTTP_INFLIGHT));
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(5)))
+            .max_redirects(0)
+            .http_status_as_error(false)
             .build(),
     );
 
@@ -145,6 +259,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     {
         let listener = bind_private_uds(&sock_path)?;
         loop {
+            let permit = tokio::select! {
+                _ = shut_rx.changed() => break,
+                p = uds_sem.clone().acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+            };
             tokio::select! {
                 _ = shut_rx.changed() => break,
                 res = listener.accept() => {
@@ -152,59 +273,97 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     let url = cfg.webhook_url.clone();
                     let fail_open = cfg.fail_open_on_error;
                     let cache_c = Arc::clone(&cache);
+                    let inflight_c = Arc::clone(&inflight);
+                    let http_sem_c = Arc::clone(&http_sem);
                     let agent_c = agent.clone();
                     tokio::spawn(async move {
+                        let _uds_permit = permit;
                         let (r, mut w) = tokio::io::split(stream);
                         let mut reader = BufReader::new(r);
                         let mut line = String::new();
                         while let Ok(true) = read_bounded_line(&mut reader, MAX_UDS_LINE_BYTES, &mut line).await {
                             let Ok(req) = serde_json::from_str::<AuthRequest>(&line) else {
+                                let _ = w.write_all(b"{\"allow\":false,\"cached\":false}\n").await;
+                                let _ = w.flush().await;
                                 continue;
                             };
                             let now = Instant::now();
                             let cached = cache_c
                                 .lock()
                                 .ok()
-                                .and_then(|m| m.get(&req.hash).filter(|e| e.expires_at > now).map(|e| e.allow));
+                                .and_then(|m| m.get(&req.hash, now));
                             let resp = if let Some(allow) = cached {
                                 AuthResponse { allow, cached: true }
                             } else {
-                                let url_c = url.clone();
-                                let hash_c = req.hash.clone();
-                                let a = agent_c.clone();
-                                let res = tokio::task::spawn_blocking(move || {
-                                    let body = match serde_json::to_vec(&AuthRequest { hash: hash_c }) {
-                                        Ok(b) => b,
-                                        Err(_) => return Ok(false),
-                                    };
-                                    a.post(&url_c)
-                                        .header("Content-Type", "application/json")
-                                        .send(body.as_slice())
-                                        .map(|r| r.status().is_success())
-                                })
-                                .await;
-                                let allow = match res {
-                                    Ok(Ok(ok)) => {
-                                        if let Ok(mut m) = cache_c.lock() {
-                                            let now = Instant::now();
-                                            cache_insert(
-                                                &mut m,
-                                                req.hash.clone(),
-                                                CacheEntry {
-                                                    allow: ok,
-                                                    expires_at: now + ttl,
-                                                },
-                                                now,
-                                                MAX_CACHE_ENTRIES,
-                                            );
-                                        }
-                                        ok
+                                // Per-hash singleflight so concurrent identical lookups share one upstream call.
+                                let flight = inflight_c.lock().ok().map(|mut guard| {
+                                    if let Some(existing) = guard.get(&req.hash) {
+                                        (false, Arc::clone(existing))
+                                    } else {
+                                        let n = Arc::new(Notify::new());
+                                        guard.insert(req.hash.clone(), Arc::clone(&n));
+                                        (true, n)
                                     }
-                                    _ => fail_open,
+                                });
+                                let Some((leader, notify)) = flight else {
+                                    let _ = w.write_all(b"{\"allow\":false,\"cached\":false}\n").await;
+                                    let _ = w.flush().await;
+                                    continue;
                                 };
-                                AuthResponse {
-                                    allow,
-                                    cached: false,
+
+                                if !leader {
+                                    let _ = tokio::time::timeout(Duration::from_secs(6), notify.notified()).await;
+                                    let now = Instant::now();
+                                    let coalesced = cache_c.lock().ok().and_then(|m| m.get(&req.hash, now));
+                                    AuthResponse {
+                                        allow: coalesced.unwrap_or(fail_open),
+                                        cached: coalesced.is_some(),
+                                    }
+                                } else {
+                                    let allow = match http_sem_c.clone().acquire_owned().await {
+                                        Ok(_http_permit) => {
+                                            let url_c = url.clone();
+                                            let hash_c = req.hash.clone();
+                                            let a = agent_c.clone();
+                                            let res = tokio::task::spawn_blocking(move || {
+                                                let body = match serde_json::to_vec(&AuthRequest { hash: hash_c }) {
+                                                    Ok(b) => b,
+                                                    Err(_) => return Ok(false),
+                                                };
+                                                a.post(&url_c)
+                                                    .header("Content-Type", "application/json")
+                                                    .send(body.as_slice())
+                                                    .map(|r| r.status().is_success())
+                                            })
+                                            .await;
+                                            match res {
+                                                Ok(Ok(ok)) => {
+                                                    if let Ok(mut m) = cache_c.lock() {
+                                                        let now = Instant::now();
+                                                        m.insert(
+                                                            req.hash.clone(),
+                                                            CacheEntry {
+                                                                allow: ok,
+                                                                expires_at: now + ttl,
+                                                            },
+                                                            now,
+                                                        );
+                                                    }
+                                                    ok
+                                                }
+                                                _ => fail_open,
+                                            }
+                                        }
+                                        Err(_) => fail_open,
+                                    };
+                                    if let Ok(mut guard) = inflight_c.lock() {
+                                        guard.remove(&req.hash);
+                                    }
+                                    notify.notify_waiters();
+                                    AuthResponse {
+                                        allow,
+                                        cached: false,
+                                    }
                                 }
                             };
                             if let Ok(out) = serde_json::to_string(&resp) {
@@ -220,7 +379,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     #[cfg(not(unix))]
     {
-        let _ = (cache, agent, ttl, sock_path, &mut shut_rx);
+        let _ = (cache, inflight, uds_sem, http_sem, agent, ttl, sock_path, &mut shut_rx);
     }
 
     Ok(())
@@ -231,122 +390,115 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cache_prunes_expired_before_evicting_live() {
+    fn cache_evicts_expired_head_before_live() {
         let now = Instant::now();
-        let mut map = HashMap::new();
-        cache_insert(
-            &mut map,
+        let mut cache = BoundedAuthCache::new(2);
+        cache.insert(
             "expired".to_owned(),
             CacheEntry {
                 allow: true,
                 expires_at: now - Duration::from_secs(1),
             },
             now,
-            2,
         );
-        cache_insert(
-            &mut map,
+        cache.insert(
             "live".to_owned(),
             CacheEntry {
                 allow: true,
                 expires_at: now + Duration::from_secs(10),
             },
             now,
-            2,
         );
-        cache_insert(
-            &mut map,
+        cache.insert(
             "new".to_owned(),
             CacheEntry {
                 allow: false,
                 expires_at: now + Duration::from_secs(20),
             },
             now,
-            2,
         );
-        assert_eq!(map.len(), 2);
-        assert!(!map.contains_key("expired"));
-        assert!(map.contains_key("live"));
-        assert!(map.contains_key("new"));
+        assert_eq!(cache.map.len(), 2);
+        assert!(cache.get("expired", now).is_none());
+        assert_eq!(cache.get("live", now), Some(true));
+        assert_eq!(cache.get("new", now), Some(false));
     }
 
     #[test]
-    fn cache_evicts_earliest_expiring_when_full() {
+    fn cache_evicts_fifo_when_full() {
         let now = Instant::now();
-        let mut map = HashMap::new();
-        cache_insert(
-            &mut map,
-            "soon".to_owned(),
+        let mut cache = BoundedAuthCache::new(2);
+        cache.insert(
+            "first".to_owned(),
             CacheEntry {
                 allow: true,
-                expires_at: now + Duration::from_secs(5),
+                expires_at: now + Duration::from_secs(60),
             },
             now,
-            2,
         );
-        cache_insert(
-            &mut map,
-            "later".to_owned(),
+        cache.insert(
+            "second".to_owned(),
             CacheEntry {
                 allow: true,
                 expires_at: now + Duration::from_secs(30),
             },
             now,
-            2,
         );
-        cache_insert(
-            &mut map,
-            "latest".to_owned(),
+        cache.insert(
+            "third".to_owned(),
             CacheEntry {
                 allow: false,
                 expires_at: now + Duration::from_secs(60),
             },
             now,
-            2,
         );
-        assert_eq!(map.len(), 2);
-        assert!(!map.contains_key("soon"));
-        assert!(map.contains_key("later"));
-        assert!(map.contains_key("latest"));
+        assert_eq!(cache.map.len(), 2);
+        assert!(cache.get("first", now).is_none());
+        assert_eq!(cache.get("second", now), Some(true));
+        assert_eq!(cache.get("third", now), Some(false));
     }
 
     #[test]
     fn cache_update_existing_key_does_not_evict() {
         let now = Instant::now();
-        let mut map = HashMap::new();
-        cache_insert(
-            &mut map,
+        let mut cache = BoundedAuthCache::new(2);
+        cache.insert(
             "a".to_owned(),
             CacheEntry {
                 allow: true,
                 expires_at: now + Duration::from_secs(10),
             },
             now,
-            2,
         );
-        cache_insert(
-            &mut map,
+        cache.insert(
             "b".to_owned(),
             CacheEntry {
                 allow: true,
                 expires_at: now + Duration::from_secs(20),
             },
             now,
-            2,
         );
-        cache_insert(
-            &mut map,
+        cache.insert(
             "a".to_owned(),
             CacheEntry {
                 allow: false,
                 expires_at: now + Duration::from_secs(30),
             },
             now,
-            2,
         );
-        assert_eq!(map.len(), 2);
-        assert_eq!(map.get("a").map(|e| e.allow), Some(false));
-        assert!(map.contains_key("b"));
+        assert_eq!(cache.map.len(), 2);
+        assert_eq!(cache.get("a", now), Some(false));
+        assert_eq!(cache.get("b", now), Some(true));
+    }
+
+    #[test]
+    fn validate_webhook_url_enforces_https() {
+        assert!(validate_webhook_url("https://auth.example.com/check", false).is_ok());
+        assert!(validate_webhook_url("http://127.0.0.1:8080/check", false).is_ok());
+        assert!(validate_webhook_url("http://localhost:8080/check", false).is_ok());
+        assert!(validate_webhook_url("http://[::1]:8080/check", false).is_ok());
+        assert!(validate_webhook_url("http://auth.example.com/check", false).is_err());
+        assert!(validate_webhook_url("http://auth.example.com/check", true).is_ok());
+        assert!(validate_webhook_url("ftp://auth.example.com/check", true).is_err());
     }
 
     #[tokio::test]

@@ -71,10 +71,13 @@ mod unix_impl {
     impl PluginSupervisor {
         /// Starts supervising the plugin subprocess in a background Tokio task.
         /// Validates the binary executes cleanly on first spawn. When the plugin
-        /// binds the socket itself (`!spec.role.host_binds_socket()`), polls
-        /// `UnixStream::connect` until ready or `ready_timeout` elapses.
+        /// binds the socket itself (`!spec.role.host_binds_socket()`), removes any
+        /// stale socket file before spawning and polls `UnixStream::connect` until
+        /// ready or `ready_timeout` elapses.
         pub async fn start(spec: PluginProcessSpec) -> Result<Self, PluginError> {
-            if let Some(parent) = spec.sock_path.parent() {
+            if let Some(parent) = spec.sock_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
                 crate::uds::ensure_runtime_dir(parent)?;
             }
             let (mut child, stdin) = spawn_once(&spec).await?;
@@ -103,15 +106,12 @@ mod unix_impl {
             &self.spec
         }
 
-        /// Triggers graceful shutdown, waits for supervisor cleanup, and removes the socket file
-        /// only when the plugin (not the host) owns it.
+        /// Triggers graceful shutdown and waits for supervisor cleanup.
+        /// Socket removal is owned solely by `run_loop` to avoid duplicate unlink races.
         pub async fn shutdown(mut self) {
             let _ = self.shutdown_tx.send(true);
             if let Some(task) = self.task.take() {
                 let _ = task.await;
-            }
-            if !self.spec.role.host_binds_socket() {
-                let _ = fs::remove_file(&self.spec.sock_path);
             }
         }
     }
@@ -156,6 +156,13 @@ mod unix_impl {
     }
 
     async fn spawn_once(spec: &PluginProcessSpec) -> Result<(Child, Option<ChildStdin>), PluginError> {
+        if !spec.role.host_binds_socket() {
+            match fs::remove_file(&spec.sock_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(PluginError::Io(e)),
+            }
+        }
         let mut cmd = Command::new(&spec.bin_path);
         cmd.env(ENV_PLUGIN_SOCK, &spec.sock_path)
             .env(ENV_PLUGIN_ROLE, spec.role.as_env_str())
@@ -163,6 +170,7 @@ mod unix_impl {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
+        cmd.process_group(0);
 
         let mut child = cmd
             .spawn()
@@ -172,8 +180,29 @@ mod unix_impl {
         let mut stdin = child.stdin.take();
         if let Some(pipe) = stdin.as_mut() {
             let payload = format!("{}\n", spec.config_json.trim_end());
-            pipe.write_all(payload.as_bytes()).await?;
-            pipe.flush().await?;
+            let write_res = tokio::time::timeout(spec.ready_timeout, async {
+                pipe.write_all(payload.as_bytes()).await?;
+                pipe.flush().await
+            })
+            .await;
+            match write_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    drop(stdin);
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(PluginError::Io(e));
+                }
+                Err(_) => {
+                    drop(stdin);
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(PluginError::Runtime(format!(
+                        "plugin '{}' timed out reading stdin config after {:?}",
+                        spec.name, spec.ready_timeout
+                    )));
+                }
+            }
         }
         Ok((child, stdin))
     }
@@ -192,10 +221,30 @@ mod unix_impl {
                         break;
                     }
                     match spawn_once(&spec).await {
-                        Ok(pair) => {
+                        Ok((mut child, stdin)) => {
+                            if !spec.role.host_binds_socket()
+                                && let Err(e) = wait_for_socket_ready(&mut child, &spec).await
+                            {
+                                drop(stdin);
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                                let _ = fs::remove_file(&spec.sock_path);
+                                tracing::warn!(
+                                    plugin = %spec.name,
+                                    error = %e,
+                                    backoff_ms = backoff.as_millis() as u64,
+                                    "restarted plugin socket failed readiness check"
+                                );
+                                tokio::select! {
+                                    _ = tokio::time::sleep(backoff) => {}
+                                    _ = shutdown_rx.changed() => break,
+                                }
+                                backoff = (backoff.saturating_mul(2)).min(spec.restart_backoff_max);
+                                continue;
+                            }
                             tracing::info!(plugin = %spec.name, "plugin subprocess restarted");
                             backoff = spec.restart_backoff_base;
-                            pair
+                            (child, stdin)
                         }
                         Err(e) => {
                             tracing::warn!(

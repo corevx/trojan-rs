@@ -19,11 +19,14 @@ fn sample_manifest(epoch: u64, asset_name: &str, sha256: &str) -> PluginManifest
         PluginPlatformAsset {
             asset: asset_name.to_owned(),
             sha256: sha256.to_owned(),
+            size: None,
         },
     );
     PluginManifest {
         manifest_epoch: epoch,
         generated_at: Some("2026-12-31T00:00:00Z".to_owned()),
+        expires_at: None,
+        repo: None,
         plugins: vec![PluginEntry {
             name: "plugin-socks5".to_owned(),
             version: "0.1.0".to_owned(),
@@ -151,7 +154,8 @@ fn cache_atomic_write_lock_and_clean() {
         Err(PluginError::CacheLocked(_))
     ));
     drop(lock1);
-    let _lock2 = SyncLock::acquire(cache.root()).unwrap_or_else(|e| panic!("{e}"));
+    let lock2 = SyncLock::acquire(cache.root()).unwrap_or_else(|e| panic!("{e}"));
+    drop(lock2);
 
     let bin = b"#!/bin/sh\nexit 0\n";
     let digest = sha256_hex(bin);
