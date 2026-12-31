@@ -665,11 +665,11 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 name = "plugin-auth-http"
 version = "0.4.4"
 dependencies = [
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "transport-tls",
  "ureq",
 ]
 

@@ -465,7 +465,7 @@ impl Default for MuxConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct ShapingConfig {
     #[serde(alias = "frame-min")]

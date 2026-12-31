@@ -421,37 +421,11 @@ fn is_loopback_authority(after_scheme: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
-fn is_disallowed_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_unspecified()
-        || v4.is_broadcast()
-        || v4.is_multicast()
-}
-
 fn is_disallowed_redirect_ip(host: &str) -> bool {
     let Ok(ip) = host.parse::<std::net::IpAddr>() else {
         return false;
     };
-    match ip {
-        std::net::IpAddr::V4(v4) => is_disallowed_ipv4(v4),
-        std::net::IpAddr::V6(v6) => {
-            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
-                return true;
-            }
-            let first = v6.segments().first().copied().unwrap_or(0);
-            // Unique local (fc00::/7) and unicast link-local (fe80::/10).
-            if (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            // IPv4-mapped IPv6 (::ffff:a.b.c.d).
-            if let [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d] = v6.octets() {
-                return is_disallowed_ipv4(std::net::Ipv4Addr::new(a, b, c, d));
-            }
-            false
-        }
-    }
+    trojan_core::is_private_or_reserved_ip(ip)
 }
 
 /// Helper to read the lockfile epoch without instantiating a fetcher.
@@ -504,6 +478,12 @@ mod tests {
         assert!(validate_fetch_url("https://[fc00::1]/bin", false, true, true).is_err());
         assert!(validate_fetch_url("https://[fe80::1]/bin", false, true, true).is_err());
         assert!(validate_fetch_url("https://[::ffff:127.0.0.1]/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://[::ffff:0:127.0.0.1]/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://100.64.0.1/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://[2002:7f00:1::]/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://[2001::1]/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://[64:ff9b::127.0.0.1]/bin", false, true, true).is_err());
+        assert!(validate_fetch_url("https://[::127.0.0.1]/bin", false, true, true).is_err());
         assert!(validate_fetch_url("https://objects.githubusercontent.com/bin", false, true, true).is_ok());
     }
 }

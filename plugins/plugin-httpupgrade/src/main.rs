@@ -3,8 +3,8 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use trojan_core::ConnMeta;
 use serde::Deserialize;
@@ -143,69 +143,78 @@ where
 {
     let (mut a_read, mut a_write) = tokio::io::split(a);
     let (mut b_read, mut b_write) = tokio::io::split(b);
-    let mut buf_a = vec![0u8; 16 * 1024];
-    let mut buf_b = vec![0u8; 16 * 1024];
-    let mut a_to_b_done = false;
-    let mut b_to_a_done = false;
-    let sleep = tokio::time::sleep(idle_timeout);
-    tokio::pin!(sleep);
-
-    loop {
-        if a_to_b_done && b_to_a_done {
-            return Ok(());
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
+    let touch = |la: &Arc<Mutex<Instant>>| {
+        if let Ok(mut g) = la.lock() {
+            *g = Instant::now();
         }
-        tokio::select! {
-            res = a_read.read(&mut buf_a), if !a_to_b_done => {
-                match res {
-                    Ok(0) => {
-                        let _ = b_write.shutdown().await;
-                        a_to_b_done = true;
-                    }
-                    Ok(n) => {
-                        sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                        if let Some(chunk) = buf_a.get(..n) {
-                            tokio::time::timeout(idle_timeout, b_write.write_all(chunk))
-                                .await
-                                .map_err(|_| {
-                                    std::io::Error::new(
-                                        std::io::ErrorKind::TimedOut,
-                                        "bidirectional relay write idle timeout",
-                                    )
-                                })??;
-                        }
-                    }
-                    Err(e) => return Err(e),
+    };
+
+    let la_ab = Arc::clone(&last_activity);
+    let a_to_b = async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match a_read.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = b_write.shutdown().await;
+                    return Ok::<(), std::io::Error>(());
                 }
-            }
-            res = b_read.read(&mut buf_b), if !b_to_a_done => {
-                match res {
-                    Ok(0) => {
-                        let _ = a_write.shutdown().await;
-                        b_to_a_done = true;
+                Ok(n) => {
+                    touch(&la_ab);
+                    if let Some(chunk) = buf.get(..n) {
+                        b_write.write_all(chunk).await?;
+                        b_write.flush().await?;
                     }
-                    Ok(n) => {
-                        sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                        if let Some(chunk) = buf_b.get(..n) {
-                            tokio::time::timeout(idle_timeout, a_write.write_all(chunk))
-                                .await
-                                .map_err(|_| {
-                                    std::io::Error::new(
-                                        std::io::ErrorKind::TimedOut,
-                                        "bidirectional relay write idle timeout",
-                                    )
-                                })??;
-                        }
-                    }
-                    Err(e) => return Err(e),
+                    touch(&la_ab);
                 }
+                Err(e) => return Err(e),
             }
-            () = &mut sleep => {
-                return Err(std::io::Error::new(
+        }
+    };
+
+    let la_ba = Arc::clone(&last_activity);
+    let b_to_a = async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match b_read.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = a_write.shutdown().await;
+                    return Ok::<(), std::io::Error>(());
+                }
+                Ok(n) => {
+                    touch(&la_ba);
+                    if let Some(chunk) = buf.get(..n) {
+                        a_write.write_all(chunk).await?;
+                        a_write.flush().await?;
+                    }
+                    touch(&la_ba);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
+
+    let idle_watch = async {
+        loop {
+            let elapsed = last_activity
+                .lock()
+                .map(|g| g.elapsed())
+                .unwrap_or(Duration::ZERO);
+            if elapsed >= idle_timeout {
+                return std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "bidirectional relay idle timeout",
-                ));
+                );
             }
+            tokio::time::sleep(idle_timeout.saturating_sub(elapsed)).await;
         }
+    };
+
+    tokio::select! {
+        res = async { tokio::try_join!(a_to_b, b_to_a) } => {
+            res.map(|((), ())| ())
+        }
+        err = idle_watch => Err(err),
     }
 }
 

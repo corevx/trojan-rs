@@ -193,7 +193,14 @@ mod unix_impl {
 
     async fn spawn_once(spec: &PluginProcessSpec) -> Result<(Child, Option<ChildStdin>), PluginError> {
         if let Some(expected_sha256) = spec.expected_sha256.as_deref() {
-            verify_binary_file_sha256(&spec.name, &spec.bin_path, expected_sha256)?;
+            let name = spec.name.clone();
+            let bin_path = spec.bin_path.clone();
+            let expected = expected_sha256.to_owned();
+            tokio::task::spawn_blocking(move || {
+                verify_binary_file_sha256(&name, &bin_path, &expected)
+            })
+            .await
+            .map_err(|e| PluginError::Io(std::io::Error::other(e.to_string())))??;
         }
         if !spec.role.host_binds_socket() {
             match fs::remove_file(&spec.sock_path) {

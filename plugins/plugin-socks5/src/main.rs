@@ -3,8 +3,8 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -188,69 +188,78 @@ where
 {
     let (mut a_read, mut a_write) = tokio::io::split(a);
     let (mut b_read, mut b_write) = tokio::io::split(b);
-    let mut buf_a = vec![0u8; 16 * 1024];
-    let mut buf_b = vec![0u8; 16 * 1024];
-    let mut a_to_b_done = false;
-    let mut b_to_a_done = false;
-    let sleep = tokio::time::sleep(idle_timeout);
-    tokio::pin!(sleep);
-
-    loop {
-        if a_to_b_done && b_to_a_done {
-            return Ok(());
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
+    let touch = |la: &Arc<Mutex<Instant>>| {
+        if let Ok(mut g) = la.lock() {
+            *g = Instant::now();
         }
-        tokio::select! {
-            res = a_read.read(&mut buf_a), if !a_to_b_done => {
-                match res {
-                    Ok(0) => {
-                        let _ = b_write.shutdown().await;
-                        a_to_b_done = true;
-                    }
-                    Ok(n) => {
-                        sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                        if let Some(chunk) = buf_a.get(..n) {
-                            tokio::time::timeout(idle_timeout, b_write.write_all(chunk))
-                                .await
-                                .map_err(|_| {
-                                    std::io::Error::new(
-                                        std::io::ErrorKind::TimedOut,
-                                        "bidirectional relay write idle timeout",
-                                    )
-                                })??;
-                        }
-                    }
-                    Err(e) => return Err(e),
+    };
+
+    let la_ab = Arc::clone(&last_activity);
+    let a_to_b = async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match a_read.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = b_write.shutdown().await;
+                    return Ok::<(), std::io::Error>(());
                 }
-            }
-            res = b_read.read(&mut buf_b), if !b_to_a_done => {
-                match res {
-                    Ok(0) => {
-                        let _ = a_write.shutdown().await;
-                        b_to_a_done = true;
+                Ok(n) => {
+                    touch(&la_ab);
+                    if let Some(chunk) = buf.get(..n) {
+                        b_write.write_all(chunk).await?;
+                        b_write.flush().await?;
                     }
-                    Ok(n) => {
-                        sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                        if let Some(chunk) = buf_b.get(..n) {
-                            tokio::time::timeout(idle_timeout, a_write.write_all(chunk))
-                                .await
-                                .map_err(|_| {
-                                    std::io::Error::new(
-                                        std::io::ErrorKind::TimedOut,
-                                        "bidirectional relay write idle timeout",
-                                    )
-                                })??;
-                        }
-                    }
-                    Err(e) => return Err(e),
+                    touch(&la_ab);
                 }
+                Err(e) => return Err(e),
             }
-            () = &mut sleep => {
-                return Err(std::io::Error::new(
+        }
+    };
+
+    let la_ba = Arc::clone(&last_activity);
+    let b_to_a = async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match b_read.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = a_write.shutdown().await;
+                    return Ok::<(), std::io::Error>(());
+                }
+                Ok(n) => {
+                    touch(&la_ba);
+                    if let Some(chunk) = buf.get(..n) {
+                        a_write.write_all(chunk).await?;
+                        a_write.flush().await?;
+                    }
+                    touch(&la_ba);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
+
+    let idle_watch = async {
+        loop {
+            let elapsed = last_activity
+                .lock()
+                .map(|g| g.elapsed())
+                .unwrap_or(Duration::ZERO);
+            if elapsed >= idle_timeout {
+                return std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "bidirectional relay idle timeout",
-                ));
+                );
             }
+            tokio::time::sleep(idle_timeout.saturating_sub(elapsed)).await;
         }
+    };
+
+    tokio::select! {
+        res = async { tokio::try_join!(a_to_b, b_to_a) } => {
+            res.map(|((), ())| ())
+        }
+        err = idle_watch => Err(err),
     }
 }
 
@@ -349,53 +358,98 @@ async fn handle_socks5_conn(
                 .await
                 .map_err(|_| "SOCKS5 UDP ASSOCIATE reply timed out")??;
 
+                let udp_sock = Arc::new(udp_sock);
                 let (mut ur, mut uw) = tokio::io::split(upstream);
-                let mut udp_buf = vec![0u8; MAX_UDP_DATAGRAM_BYTES];
-                let mut ctrl_buf = [0u8; 64];
-                let mut client_udp_addr: Option<SocketAddr> = None;
-                let expected_ip = peer.ip();
-                let idle = tokio::time::sleep(TUNNEL_IDLE_TIMEOUT);
-                tokio::pin!(idle);
-
-                loop {
-                    tokio::select! {
-                        // RFC 1928 §7: UDP association terminates when TCP control closes.
-                        ctrl = client.read(&mut ctrl_buf) => {
-                            match ctrl {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {}
-                            }
-                        }
-                        recv = udp_sock.recv_from(&mut udp_buf) => {
-                            let Ok((n, from)) = recv else { break };
-                            if from.ip() != expected_ip {
-                                continue;
-                            }
-                            client_udp_addr = Some(from);
-                            let Some(raw) = udp_buf.get(..n) else { continue };
-                            let Some((target, payload)) = parse_socks5_udp_datagram(raw) else { continue };
-                            if let Ok(encoded) = encode_udp_packet(&target, payload) {
-                                idle.as_mut().reset(tokio::time::Instant::now() + TUNNEL_IDLE_TIMEOUT);
-                                if tokio::time::timeout(TUNNEL_IDLE_TIMEOUT, uw.write_all(&encoded))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                                let _ = uw.flush().await;
-                            }
-                        }
-                        pkt = read_udp_packet(&mut ur) => {
-                            let Ok(udp_pkt) = pkt else { break };
-                            idle.as_mut().reset(tokio::time::Instant::now() + TUNNEL_IDLE_TIMEOUT);
-                            if let Some(dst) = client_udp_addr
-                                && let Some(dgram) = encode_socks5_udp_datagram(&udp_pkt.target, &udp_pkt.payload)
-                            {
-                                let _ = udp_sock.send_to(&dgram, dst).await;
-                            }
-                        }
-                        () = &mut idle => break,
+                let client_udp_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+                let last_activity = Arc::new(Mutex::new(Instant::now()));
+                let touch = |la: &Arc<Mutex<Instant>>| {
+                    if let Ok(mut g) = la.lock() {
+                        *g = Instant::now();
                     }
+                };
+                let expected_ip = peer.ip().to_canonical();
+
+                // RFC 1928 §7: UDP association terminates when TCP control closes.
+                let ctrl_eof = async {
+                    let mut ctrl_buf = [0u8; 64];
+                    loop {
+                        match client.read(&mut ctrl_buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                };
+
+                let udp_up = Arc::clone(&udp_sock);
+                let dst_up = Arc::clone(&client_udp_addr);
+                let la_up = Arc::clone(&last_activity);
+                let uplink = async {
+                    let mut udp_buf = vec![0u8; MAX_UDP_DATAGRAM_BYTES];
+                    loop {
+                        let Ok((n, from)) = udp_up.recv_from(&mut udp_buf).await else {
+                            break;
+                        };
+                        if from.ip().to_canonical() != expected_ip {
+                            continue;
+                        }
+                        if let Ok(mut g) = dst_up.lock() {
+                            *g = Some(from);
+                        }
+                        let Some(raw) = udp_buf.get(..n) else {
+                            continue;
+                        };
+                        let Some((target, payload)) = parse_socks5_udp_datagram(raw) else {
+                            continue;
+                        };
+                        if let Ok(encoded) = encode_udp_packet(&target, payload) {
+                            touch(&la_up);
+                            if uw.write_all(&encoded).await.is_err() {
+                                break;
+                            }
+                            let _ = uw.flush().await;
+                            touch(&la_up);
+                        }
+                    }
+                };
+
+                let udp_down = Arc::clone(&udp_sock);
+                let dst_down = Arc::clone(&client_udp_addr);
+                let la_down = Arc::clone(&last_activity);
+                let downlink = async {
+                    loop {
+                        // Keep read_udp_packet in a dedicated future: it is NOT cancellation-safe.
+                        let Ok(udp_pkt) = read_udp_packet(&mut ur).await else {
+                            break;
+                        };
+                        touch(&la_down);
+                        let dst = dst_down.lock().ok().and_then(|g| *g);
+                        if let Some(dst) = dst
+                            && let Some(dgram) =
+                                encode_socks5_udp_datagram(&udp_pkt.target, &udp_pkt.payload)
+                        {
+                            let _ = udp_down.send_to(&dgram, dst).await;
+                        }
+                    }
+                };
+
+                let idle_watch = async {
+                    loop {
+                        let elapsed = last_activity
+                            .lock()
+                            .map(|g| g.elapsed())
+                            .unwrap_or(Duration::ZERO);
+                        if elapsed >= TUNNEL_IDLE_TIMEOUT {
+                            break;
+                        }
+                        tokio::time::sleep(TUNNEL_IDLE_TIMEOUT.saturating_sub(elapsed)).await;
+                    }
+                };
+
+                tokio::select! {
+                    () = ctrl_eof => {}
+                    () = uplink => {}
+                    () = downlink => {}
+                    () = idle_watch => {}
                 }
                 Ok(())
             }

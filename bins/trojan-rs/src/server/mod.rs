@@ -6,6 +6,7 @@ mod reverse;
 
 pub use control::{ControlAuthClient, MetricsSnapshot, ServerMetrics};
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -27,7 +28,7 @@ use trojan_proto::{
 };
 use ws_lite::ServerConfig as WsServerConfig;
 
-use crate::config::{AppConfig, RunType};
+use crate::config::{AppConfig, RunType, ShapingConfig};
 use crate::util::wait_shutdown;
 
 use accept::{bind_high_backlog_listener, spawn_dedicated_accept_thread};
@@ -61,6 +62,8 @@ struct NonReloadableSnapshot {
     plugins_tag: Option<String>,
     plugins_mirror_url: Option<String>,
     plugins_inbound_count: usize,
+    plugins_configs: HashMap<String, serde_json::Value>,
+    shaping: ShapingConfig,
 }
 
 impl NonReloadableSnapshot {
@@ -91,6 +94,8 @@ impl NonReloadableSnapshot {
             plugins_tag: cfg.plugins.tag.clone(),
             plugins_mirror_url: cfg.plugins.mirror_url.clone(),
             plugins_inbound_count: cfg.plugins.inbound_plugins.len(),
+            plugins_configs: cfg.plugins.plugin_configs.clone(),
+            shaping: cfg.shaping.clone(),
         }
     }
 
@@ -161,8 +166,12 @@ impl NonReloadableSnapshot {
             || self.plugins_tag != cfg.plugins.tag
             || self.plugins_mirror_url != cfg.plugins.mirror_url
             || self.plugins_inbound_count != cfg.plugins.inbound_plugins.len()
+            || self.plugins_configs != cfg.plugins.plugin_configs
         {
             changed.push("plugins");
+        }
+        if self.shaping != cfg.shaping {
+            changed.push("shaping");
         }
         changed
     }

@@ -24,7 +24,6 @@ struct AuthHttpConfig {
     webhook_url: String,
     #[serde(default = "default_cache_ttl_secs")]
     cache_ttl_secs: u64,
-    #[allow(dead_code)]
     #[serde(default)]
     fail_open_on_error: bool,
     #[serde(default)]
@@ -310,6 +309,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 res = listener.accept() => {
                     let Ok((stream, _)) = res else { break };
                     let url = cfg.webhook_url.clone();
+                    let fail_open = cfg.fail_open_on_error;
                     let cache_c = Arc::clone(&cache);
                     let inflight_c = Arc::clone(&inflight);
                     let http_sem_c = Arc::clone(&http_sem);
@@ -379,7 +379,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                             transient: false,
                                         },
                                         None => AuthResponse {
-                                            allow: false,
+                                            allow: fail_open,
                                             cached: false,
                                             transient: true,
                                         },
@@ -435,7 +435,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                             }
                                         }
                                         None => AuthResponse {
-                                            allow: false,
+                                            allow: fail_open,
                                             cached: false,
                                             transient: true,
                                         },
