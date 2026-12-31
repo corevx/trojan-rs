@@ -16,6 +16,7 @@ HOSTS=()
 DRY_RUN=0
 BUILD_AMD64=0
 CARGO_FEATURES="${CARGO_FEATURES:-}"
+USE_IMAGE_USER=0
 
 usage() {
     cat <<'EOF'
@@ -32,6 +33,7 @@ Options:
   --health-mode <mode>    Healthcheck mode: tcp or http (default: tcp)
   --health-path <path>    HTTP probe path when --health-mode=http (default: /)
   --soak-sec <sec>        Healthcheck soak window in seconds (default: 20)
+  --use-image-user        Do not inject --user 0:0 when the old container has no explicit User
   --dry-run               Inspect remote hosts and print plan without changing containers
   -h, --help              Show this help message
 
@@ -51,6 +53,7 @@ while [ $# -gt 0 ]; do
         --health-mode) HEALTH_MODE="$2"; shift 2 ;;
         --health-path) HEALTH_PATH="$2"; shift 2 ;;
         --soak-sec) SOAK_SEC="$2"; shift 2 ;;
+        --use-image-user) USE_IMAGE_USER=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         -*) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -119,6 +122,7 @@ SOAK_SEC="$6"
 TAR_NAME="$7"
 HEALTH_MODE="${8:-tcp}"
 HEALTH_PATH="${9:-/}"
+USE_IMAGE_USER="${10:-0}"
 
 if docker info >/dev/null 2>&1; then
     DOCKER=(docker)
@@ -245,9 +249,10 @@ log "Tagged rollback image: $ROLLBACK_TAG"
 RUN_ARGS_FILE="${STAGE_DIR}/run_args.txt"
 INSPECT_JSON="${STAGE_DIR}/inspect.json"
 "${DOCKER[@]}" inspect "$CONTAINER_NAME" > "$INSPECT_JSON"
-python3 - "$RUN_ARGS_FILE" "$INSPECT_JSON" <<'PY'
+python3 - "$RUN_ARGS_FILE" "$INSPECT_JSON" "$USE_IMAGE_USER" <<'PY'
 import json, sys
 out_path, in_path = sys.argv[1], sys.argv[2]
+use_image_user = (sys.argv[3] if len(sys.argv) > 3 else "0") == "1"
 with open(in_path, "r") as f:
     data = json.load(f)[0]
 hc = data.get("HostConfig") or {}
@@ -256,9 +261,12 @@ args = []
 net_mode = hc.get("NetworkMode") or ""
 if net_mode:
     args += ["--network", net_mode]
-# Preserve the effective runtime user from the previous container (empty means root in Docker).
+# Preserve the effective runtime user from the previous container unless --use-image-user is set.
 prev_user = (cfg.get("User") or "").strip()
-args += ["--user", prev_user if prev_user else "0:0"]
+if prev_user:
+    args += ["--user", prev_user]
+elif not use_image_user:
+    args += ["--user", "0:0"]
 restart = (hc.get("RestartPolicy") or {}).get("Name") or ""
 if restart and restart != "no":
     max_retry = (hc.get("RestartPolicy") or {}).get("MaximumRetryCount") or 0
@@ -409,10 +417,26 @@ DRY_EOF
     scp -q -o BatchMode=yes "$IMAGE_TAR" "$REMOTE_SCRIPT" "${host}:${REMOTE_STAGE}/"
     echo "[$host] Executing remote cutover with automatic rollback (SIGHUP-safe)..."
     ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 "$host" \
-        "chmod +x '${REMOTE_STAGE}/remote-cutover.sh' && (nohup setsid '${REMOTE_STAGE}/remote-cutover.sh' '${REMOTE_STAGE}' '${IMAGE_TAG}' '${SHA256_VAL}' '${CONTAINER_NAME}' '${HEALTH_PORT}' '${SOAK_SEC}' '${TAR_NAME}' '${HEALTH_MODE}' '${HEALTH_PATH}' </dev/null >'${REMOTE_STAGE}/stdout.log' 2>&1 & echo \$! > '${REMOTE_STAGE}/pid') && while kill -0 \$(cat '${REMOTE_STAGE}/pid') 2>/dev/null; do sleep 1; done && cat '${REMOTE_STAGE}/stdout.log' 2>/dev/null || true" || true
-    # Wait up to 45s in case SSH dropped mid-restart while remote script finished cutover/rollback.
+        "chmod +x '${REMOTE_STAGE}/remote-cutover.sh' && (nohup setsid '${REMOTE_STAGE}/remote-cutover.sh' '${REMOTE_STAGE}' '${IMAGE_TAG}' '${SHA256_VAL}' '${CONTAINER_NAME}' '${HEALTH_PORT}' '${SOAK_SEC}' '${TAR_NAME}' '${HEALTH_MODE}' '${HEALTH_PATH}' '${USE_IMAGE_USER}' </dev/null >'${REMOTE_STAGE}/stdout.log' 2>&1 & echo \$! > '${REMOTE_STAGE}/pid') && while kill -0 \$(cat '${REMOTE_STAGE}/pid') 2>/dev/null; do sleep 1; done && cat '${REMOTE_STAGE}/stdout.log' 2>/dev/null || true" || true
+    # Wait up to SOAK_SEC + 30s in case SSH dropped mid-restart while remote script finished cutover/rollback.
     echo "[$host] Verifying final remote container state..."
-    sleep 3
+    WAIT_TIMEOUT=$((SOAK_SEC + 30))
+    WAIT_DEADLINE=$(( $(date +%s) + WAIT_TIMEOUT ))
+    STAGE_DONE=0
+    while true; do
+        if ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" "test ! -d '$REMOTE_STAGE'" >/dev/null 2>&1; then
+            STAGE_DONE=1
+            break
+        fi
+        if [ "$(date +%s)" -ge "$WAIT_DEADLINE" ]; then
+            break
+        fi
+        sleep 2
+    done
+    if [ "$STAGE_DONE" -ne 1 ]; then
+        echo "[$host] FAILED: remote staging dir $REMOTE_STAGE still present after ${WAIT_TIMEOUT}s" >&2
+        exit 1
+    fi
     FINAL_STATE="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "if docker info >/dev/null 2>&1; then D=docker; else D='sudo -n docker'; fi; \$D inspect -f '{{.Config.Image}} {{.State.Running}} {{.RestartCount}}' '$CONTAINER_NAME'" 2>/dev/null || echo "UNKNOWN")"
     echo "[$host] Final state: $FINAL_STATE"
     case "$FINAL_STATE" in
