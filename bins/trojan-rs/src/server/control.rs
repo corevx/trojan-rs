@@ -66,6 +66,21 @@ impl AuthCacheState {
     }
 }
 
+struct InflightGuard<'a> {
+    inflight: &'a Mutex<HashMap<String, Arc<Notify>>>,
+    key: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inflight.lock() {
+            guard.remove(&self.key);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
 /// Optional external `control-auth` UDS client with an O(1) bounded positive+negative cache
 /// and per-hash singleflight coalescing.
 ///
@@ -111,12 +126,11 @@ impl ControlAuthClient {
 
     /// Looks up a cached decision for `hash_hex` at instant `now`.
     pub fn cache_lookup(&self, hash_hex: &str, now: Instant) -> Option<bool> {
-        let mut guard = self.cache.lock().ok()?;
+        let guard = self.cache.lock().ok()?;
         let entry = guard.map.get(hash_hex).copied()?;
         if entry.expires_at > now {
             Some(entry.allow)
         } else {
-            guard.map.remove(hash_hex);
             None
         }
     }
@@ -131,11 +145,20 @@ impl ControlAuthClient {
         };
         let is_new = !guard.map.contains_key(&hash_hex);
         if is_new {
-            // Amortized O(1): pop stale/removed keys from the front until below capacity.
-            while guard.map.len() >= self.max_entries {
+            // Amortized O(1): evict expired front items and bound `order` length.
+            while guard.map.len() >= self.max_entries
+                || guard.order.len() >= self.max_entries.saturating_mul(2)
+            {
                 let Some(oldest_key) = guard.order.pop_front() else {
                     break;
                 };
+                if guard.map.len() < self.max_entries
+                    && let Some(e) = guard.map.get(&oldest_key)
+                    && e.expires_at > now
+                {
+                    guard.order.push_back(oldest_key);
+                    break;
+                }
                 guard.map.remove(&oldest_key);
             }
             guard.order.push_back(hash_hex.clone());
@@ -168,23 +191,37 @@ impl ControlAuthClient {
         }
 
         // Singleflight: coalesce concurrent identical misses onto a single UDS roundtrip.
-        let waiter = {
+        let mut leader_guard = None;
+        let mut follower_wait = None;
+        {
             let Ok(mut inf) = self.inflight.lock() else {
                 return false;
             };
-            if let Some(notify) = inf.get(hash_hex) {
-                Some(Arc::clone(notify))
-            } else {
-                inf.insert(hash_hex.to_owned(), Arc::new(Notify::new()));
-                None
+            // Double-check cache under inflight lock to avoid missed wakeup after leader finishes.
+            if let Some(cached) = self.cache_lookup(hash_hex, Instant::now()) {
+                return cached;
             }
-        };
+            if let Some(existing) = inf.get(hash_hex) {
+                let mut wait = Box::pin(Arc::clone(existing).notified_owned());
+                wait.as_mut().enable();
+                follower_wait = Some(wait);
+            } else {
+                let notify = Arc::new(Notify::new());
+                inf.insert(hash_hex.to_owned(), Arc::clone(&notify));
+                leader_guard = Some(InflightGuard {
+                    inflight: &self.inflight,
+                    key: hash_hex.to_owned(),
+                    notify,
+                });
+            }
+        }
 
-        if let Some(notify) = waiter {
-            notify.notified().await;
+        if let Some(wait) = follower_wait {
+            let _ = tokio::time::timeout(AUTH_UDS_TIMEOUT, wait).await;
             return self.cache_lookup(hash_hex, Instant::now()).unwrap_or(false);
         }
 
+        let _inflight_guard = leader_guard;
         let res = self.query_uds(hash_hex).await;
         let allow = match res {
             Ok(decision) => {
@@ -212,11 +249,7 @@ impl ControlAuthClient {
             }
         };
 
-        if let Ok(mut inf) = self.inflight.lock()
-            && let Some(notify) = inf.remove(hash_hex)
-        {
-            notify.notify_waiters();
-        }
+        drop(_inflight_guard);
         allow
     }
 
@@ -434,15 +467,39 @@ mod tests {
         assert_eq!(client.cache_lookup("h1", t0 + Duration::from_secs(10)), Some(true));
         assert_eq!(client.cache_lookup("h2", t0 + Duration::from_secs(10)), Some(false));
 
-        // After TTL expires, entries are evicted lazily.
+        // After TTL expires, lookups miss without removing from `map` so re-inserts update in place.
         assert_eq!(client.cache_lookup("h1", t0 + Duration::from_secs(31)), None);
         assert_eq!(client.cache_lookup("h2", t0 + Duration::from_secs(31)), None);
-        assert_eq!(client.cache_len(), 0);
+        assert_eq!(client.cache_len(), 2);
 
         client.cache_insert("h3".to_owned(), true, t0);
-        assert_eq!(client.cache_len(), 1);
+        assert_eq!(client.cache_len(), 3);
         client.clear_cache();
         assert_eq!(client.cache_len(), 0);
+    }
+
+    #[test]
+    fn control_auth_cache_order_bounded_on_repeated_expiration() {
+        let ttl = Duration::from_secs(30);
+        let max_entries = 16;
+        let client = ControlAuthClient::with_options(
+            PathBuf::from("/tmp/nonexistent.sock"),
+            ttl,
+            max_entries,
+        );
+        let mut now = Instant::now();
+        for i in 0..1_000 {
+            let key = if i % 2 == 0 { "user-a" } else { "user-b" };
+            assert_eq!(client.cache_lookup(key, now), None);
+            client.cache_insert(key.to_owned(), true, now);
+            now += ttl + Duration::from_secs(1);
+        }
+        let order_len = client
+            .cache
+            .lock()
+            .map(|g| g.order.len())
+            .unwrap_or(usize::MAX);
+        assert!(order_len <= max_entries * 2, "order grew to {order_len}");
     }
 
     #[test]

@@ -78,6 +78,21 @@ struct CacheEntry {
     expires_at: Instant,
 }
 
+struct InflightGuard {
+    inflight: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    key: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inflight.lock() {
+            guard.remove(&self.key);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
 /// O(1) amortized bounded FIFO cache avoiding full-table scans under `std::sync::Mutex`.
 #[derive(Default)]
 struct BoundedAuthCache {
@@ -296,23 +311,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 AuthResponse { allow, cached: true }
                             } else {
                                 // Per-hash singleflight so concurrent identical lookups share one upstream call.
-                                let flight = inflight_c.lock().ok().map(|mut guard| {
-                                    if let Some(existing) = guard.get(&req.hash) {
-                                        (false, Arc::clone(existing))
+                                let mut leader_guard = None;
+                                let mut follower_wait = None;
+                                let mut race_cached = None;
+                                {
+                                    let Ok(mut guard) = inflight_c.lock() else {
+                                        let _ = w.write_all(b"{\"allow\":false,\"cached\":false}\n").await;
+                                        let _ = w.flush().await;
+                                        continue;
+                                    };
+                                    // Double-check cache under inflight lock to avoid missed wakeup after leader finishes.
+                                    let now = Instant::now();
+                                    if let Some(allow) = cache_c.lock().ok().and_then(|m| m.get(&req.hash, now)) {
+                                        race_cached = Some(allow);
+                                    } else if let Some(existing) = guard.get(&req.hash) {
+                                        let mut wait = Box::pin(Arc::clone(existing).notified_owned());
+                                        wait.as_mut().enable();
+                                        follower_wait = Some(wait);
                                     } else {
                                         let n = Arc::new(Notify::new());
                                         guard.insert(req.hash.clone(), Arc::clone(&n));
-                                        (true, n)
+                                        leader_guard = Some(InflightGuard {
+                                            inflight: Arc::clone(&inflight_c),
+                                            key: req.hash.clone(),
+                                            notify: n,
+                                        });
                                     }
-                                });
-                                let Some((leader, notify)) = flight else {
-                                    let _ = w.write_all(b"{\"allow\":false,\"cached\":false}\n").await;
-                                    let _ = w.flush().await;
-                                    continue;
-                                };
+                                }
 
-                                if !leader {
-                                    let _ = tokio::time::timeout(Duration::from_secs(6), notify.notified()).await;
+                                if let Some(allow) = race_cached {
+                                    AuthResponse {
+                                        allow,
+                                        cached: true,
+                                    }
+                                } else if let Some(wait) = follower_wait {
+                                    let _ = tokio::time::timeout(Duration::from_secs(6), wait).await;
                                     let now = Instant::now();
                                     let coalesced = cache_c.lock().ok().and_then(|m| m.get(&req.hash, now));
                                     AuthResponse {
@@ -320,6 +353,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                         cached: coalesced.is_some(),
                                     }
                                 } else {
+                                    let _inflight_guard = leader_guard;
                                     let allow = match http_sem_c.clone().acquire_owned().await {
                                         Ok(_http_permit) => {
                                             let url_c = url.clone();
@@ -356,10 +390,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                         }
                                         Err(_) => fail_open,
                                     };
-                                    if let Ok(mut guard) = inflight_c.lock() {
-                                        guard.remove(&req.hash);
-                                    }
-                                    notify.notify_waiters();
+                                    drop(_inflight_guard);
                                     AuthResponse {
                                         allow,
                                         cached: false,
