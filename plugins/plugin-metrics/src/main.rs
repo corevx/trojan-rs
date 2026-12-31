@@ -4,11 +4,16 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
+
+const MAX_UDS_LINE_BYTES: u64 = 64 * 1024;
+const MAX_CONCURRENT_SCRAPES: usize = 64;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Deserialize)]
 struct MetricsPluginConfig {
@@ -70,6 +75,61 @@ impl MetricsSnapshot {
     }
 }
 
+fn is_metrics_path(req_bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(req_bytes) else {
+        return false;
+    };
+    let Some(first_line) = text.lines().next() else {
+        return false;
+    };
+    let mut parts = first_line.split_whitespace();
+    let Some(_method) = parts.next() else {
+        return false;
+    };
+    let Some(raw_path) = parts.next() else {
+        return false;
+    };
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
+    path == "/metrics"
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: u64,
+    out: &mut String,
+) -> std::io::Result<bool> {
+    out.clear();
+    let n = reader.take(max_bytes).read_line(out).await?;
+    if n == 0 {
+        return Ok(false);
+    }
+    if out.len() as u64 >= max_bytes && !out.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "UDS line exceeded maximum allowed length",
+        ));
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn bind_private_uds(
+    sock_path: &std::path::Path,
+) -> Result<tokio::net::UnixListener, Box<dyn std::error::Error + Send + Sync>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = sock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let _ = std::fs::remove_file(sock_path);
+    let listener = tokio::net::UnixListener::bind(sock_path)?;
+    std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut stdin = BufReader::new(tokio::io::stdin());
@@ -87,6 +147,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let snapshot = Arc::new(RwLock::new(MetricsSnapshot::default()));
     let listen_addr: SocketAddr = cfg.listen.parse()?;
     let http_listener = TcpListener::bind(listen_addr).await?;
+    let scrape_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SCRAPES));
 
     let (shut_tx, mut shut_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -108,8 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .or_else(|| std::env::var("TROJAN_PLUGIN_SOCK").ok())
     {
         let sock = PathBuf::from(sock_str);
-        let _ = std::fs::remove_file(&sock);
-        let uds = tokio::net::UnixListener::bind(&sock)?;
+        let uds = bind_private_uds(&sock)?;
         let snap = Arc::clone(&snapshot);
         let mut uds_shut = shut_rx.clone();
         tokio::spawn(async move {
@@ -120,8 +180,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         let Ok((stream, _)) = res else { break };
                         let snap_c = Arc::clone(&snap);
                         tokio::spawn(async move {
-                            let mut lines = BufReader::new(stream).lines();
-                            while let Ok(Some(line)) = lines.next_line().await {
+                            let mut reader = BufReader::new(stream);
+                            let mut line = String::new();
+                            while let Ok(true) = read_bounded_line(&mut reader, MAX_UDS_LINE_BYTES, &mut line).await {
                                 if let Ok(parsed) = serde_json::from_str::<MetricsSnapshot>(&line) {
                                     *snap_c.write().await = parsed;
                                 }
@@ -139,20 +200,92 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             _ = shut_rx.changed() => break,
             res = http_listener.accept() => {
                 let Ok((mut stream, _)) = res else { break };
+                let Ok(permit) = scrape_sem.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let snap = Arc::clone(&snapshot);
                 tokio::spawn(async move {
-                    let mut req_buf = [0u8; 1024];
-                    let _ = stream.read(&mut req_buf).await;
-                    let body = snap.read().await.render_prometheus();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.flush().await;
+                    let _permit = permit;
+                    let mut req_buf = [0u8; 4096];
+                    let Ok(Ok(n)) = tokio::time::timeout(HTTP_IO_TIMEOUT, stream.read(&mut req_buf)).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_slice = req_buf.get(..n).unwrap_or_default();
+                    let resp = if is_metrics_path(req_slice) {
+                        let body = snap.read().await.render_prometheus();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                    };
+                    let _ = tokio::time::timeout(HTTP_IO_TIMEOUT, async {
+                        stream.write_all(resp.as_bytes()).await?;
+                        stream.flush().await
+                    })
+                    .await;
                 });
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_path_validation() {
+        assert!(is_metrics_path(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        assert!(is_metrics_path(b"GET /metrics?format=prom HTTP/1.1\r\n\r\n"));
+        assert!(!is_metrics_path(b"GET / HTTP/1.1\r\n\r\n"));
+        assert!(!is_metrics_path(b"GET /metrics/extra HTTP/1.1\r\n\r\n"));
+        assert!(!is_metrics_path(b"GET /healthz HTTP/1.1\r\n\r\n"));
+        assert!(!is_metrics_path(b""));
+        assert!(!is_metrics_path(&[0xff, 0xfe]));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_enforces_64k_limit() {
+        let valid = b"{\"active_connections\":3}\n";
+        let mut reader = BufReader::new(valid.as_slice());
+        let mut line = String::new();
+        assert!(matches!(
+            read_bounded_line(&mut reader, MAX_UDS_LINE_BYTES, &mut line).await,
+            Ok(true)
+        ));
+
+        let oversized = vec![b'x'; 64 * 1024 + 1];
+        let mut reader = BufReader::new(oversized.as_slice());
+        assert!(read_bounded_line(&mut reader, MAX_UDS_LINE_BYTES, &mut line).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_private_uds_sets_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir();
+        assert!(dir.is_ok());
+        if let Ok(dir) = dir {
+            let parent = dir.path().join("metricsdir");
+            let sock = parent.join("metrics.sock");
+            let listener = bind_private_uds(&sock);
+            assert!(listener.is_ok());
+            if let (Ok(parent_meta), Ok(sock_meta)) =
+                (std::fs::metadata(&parent), std::fs::metadata(&sock))
+            {
+                assert_eq!(parent_meta.permissions().mode() & 0o777, 0o700);
+                assert_eq!(sock_meta.permissions().mode() & 0o777, 0o600);
+            } else {
+                panic!("failed to read metadata");
+            }
+        }
+    }
 }

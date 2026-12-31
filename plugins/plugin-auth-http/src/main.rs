@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+const MAX_UDS_LINE_BYTES: u64 = 4096;
+const MAX_CACHE_ENTRIES: usize = 16_384;
 
 #[derive(Debug, Deserialize)]
 struct AuthHttpConfig {
@@ -41,8 +44,71 @@ struct CacheEntry {
     expires_at: Instant,
 }
 
+fn cache_insert(
+    map: &mut HashMap<String, CacheEntry>,
+    key: String,
+    entry: CacheEntry,
+    now: Instant,
+    max_entries: usize,
+) {
+    if max_entries == 0 {
+        return;
+    }
+    if !map.contains_key(&key) && map.len() >= max_entries {
+        map.retain(|_, v| v.expires_at > now);
+        if map.len() >= max_entries
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    map.insert(key, entry);
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: u64,
+    out: &mut String,
+) -> std::io::Result<bool> {
+    out.clear();
+    let n = reader.take(max_bytes).read_line(out).await?;
+    if n == 0 {
+        return Ok(false);
+    }
+    if out.len() as u64 >= max_bytes && !out.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "UDS line exceeded maximum allowed length",
+        ));
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn bind_private_uds(
+    sock_path: &std::path::Path,
+) -> Result<tokio::net::UnixListener, Box<dyn std::error::Error + Send + Sync>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = sock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let _ = std::fs::remove_file(sock_path);
+    let listener = tokio::net::UnixListener::bind(sock_path)?;
+    std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    transport_tls::install_default_crypto_provider()?;
+
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut cfg_line = String::new();
     let _ = stdin.read_line(&mut cfg_line).await?;
@@ -77,8 +143,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     #[cfg(unix)]
     {
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = tokio::net::UnixListener::bind(&sock_path)?;
+        let listener = bind_private_uds(&sock_path)?;
         loop {
             tokio::select! {
                 _ = shut_rx.changed() => break,
@@ -90,8 +155,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     let agent_c = agent.clone();
                     tokio::spawn(async move {
                         let (r, mut w) = tokio::io::split(stream);
-                        let mut lines = BufReader::new(r).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
+                        let mut reader = BufReader::new(r);
+                        let mut line = String::new();
+                        while let Ok(true) = read_bounded_line(&mut reader, MAX_UDS_LINE_BYTES, &mut line).await {
                             let Ok(req) = serde_json::from_str::<AuthRequest>(&line) else {
                                 continue;
                             };
@@ -120,12 +186,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 let allow = match res {
                                     Ok(Ok(ok)) => {
                                         if let Ok(mut m) = cache_c.lock() {
-                                            m.insert(
+                                            let now = Instant::now();
+                                            cache_insert(
+                                                &mut m,
                                                 req.hash.clone(),
                                                 CacheEntry {
                                                     allow: ok,
-                                                    expires_at: Instant::now() + ttl,
+                                                    expires_at: now + ttl,
                                                 },
+                                                now,
+                                                MAX_CACHE_ENTRIES,
                                             );
                                         }
                                         ok
@@ -154,4 +224,166 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_prunes_expired_before_evicting_live() {
+        let now = Instant::now();
+        let mut map = HashMap::new();
+        cache_insert(
+            &mut map,
+            "expired".to_owned(),
+            CacheEntry {
+                allow: true,
+                expires_at: now - Duration::from_secs(1),
+            },
+            now,
+            2,
+        );
+        cache_insert(
+            &mut map,
+            "live".to_owned(),
+            CacheEntry {
+                allow: true,
+                expires_at: now + Duration::from_secs(10),
+            },
+            now,
+            2,
+        );
+        cache_insert(
+            &mut map,
+            "new".to_owned(),
+            CacheEntry {
+                allow: false,
+                expires_at: now + Duration::from_secs(20),
+            },
+            now,
+            2,
+        );
+        assert_eq!(map.len(), 2);
+        assert!(!map.contains_key("expired"));
+        assert!(map.contains_key("live"));
+        assert!(map.contains_key("new"));
+    }
+
+    #[test]
+    fn cache_evicts_earliest_expiring_when_full() {
+        let now = Instant::now();
+        let mut map = HashMap::new();
+        cache_insert(
+            &mut map,
+            "soon".to_owned(),
+            CacheEntry {
+                allow: true,
+                expires_at: now + Duration::from_secs(5),
+            },
+            now,
+            2,
+        );
+        cache_insert(
+            &mut map,
+            "later".to_owned(),
+            CacheEntry {
+                allow: true,
+                expires_at: now + Duration::from_secs(30),
+            },
+            now,
+            2,
+        );
+        cache_insert(
+            &mut map,
+            "latest".to_owned(),
+            CacheEntry {
+                allow: false,
+                expires_at: now + Duration::from_secs(60),
+            },
+            now,
+            2,
+        );
+        assert_eq!(map.len(), 2);
+        assert!(!map.contains_key("soon"));
+        assert!(map.contains_key("later"));
+        assert!(map.contains_key("latest"));
+    }
+
+    #[test]
+    fn cache_update_existing_key_does_not_evict() {
+        let now = Instant::now();
+        let mut map = HashMap::new();
+        cache_insert(
+            &mut map,
+            "a".to_owned(),
+            CacheEntry {
+                allow: true,
+                expires_at: now + Duration::from_secs(10),
+            },
+            now,
+            2,
+        );
+        cache_insert(
+            &mut map,
+            "b".to_owned(),
+            CacheEntry {
+                allow: true,
+                expires_at: now + Duration::from_secs(20),
+            },
+            now,
+            2,
+        );
+        cache_insert(
+            &mut map,
+            "a".to_owned(),
+            CacheEntry {
+                allow: false,
+                expires_at: now + Duration::from_secs(30),
+            },
+            now,
+            2,
+        );
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("a").map(|e| e.allow), Some(false));
+        assert!(map.contains_key("b"));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_enforces_limit() {
+        let data = b"{\"hash\":\"abc\"}\n";
+        let mut reader = BufReader::new(data.as_slice());
+        let mut line = String::new();
+        let ok = read_bounded_line(&mut reader, 64, &mut line).await;
+        assert!(matches!(ok, Ok(true)));
+        assert_eq!(line, "{\"hash\":\"abc\"}\n");
+
+        let oversized = vec![b'a'; 4097];
+        let mut reader = BufReader::new(oversized.as_slice());
+        let err = read_bounded_line(&mut reader, MAX_UDS_LINE_BYTES, &mut line).await;
+        assert!(err.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_private_uds_sets_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir();
+        assert!(dir.is_ok());
+        if let Ok(dir) = dir {
+            let parent = dir.path().join("sockdir");
+            let sock = parent.join("auth.sock");
+            let listener = bind_private_uds(&sock);
+            assert!(listener.is_ok());
+            if let (Ok(parent_meta), Ok(sock_meta)) =
+                (std::fs::metadata(&parent), std::fs::metadata(&sock))
+            {
+                assert_eq!(parent_meta.permissions().mode() & 0o777, 0o700);
+                assert_eq!(sock_meta.permissions().mode() & 0o777, 0o600);
+            } else {
+                panic!("failed to read metadata");
+            }
+        }
+    }
 }

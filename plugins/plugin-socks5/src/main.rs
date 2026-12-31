@@ -3,11 +3,20 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use trojan_proto::{Address, Command, TargetAddr};
+
+const MAX_CONCURRENT_CONNS: usize = 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Deserialize)]
 struct Socks5Config {
@@ -21,11 +30,9 @@ fn default_listen() -> String {
     "127.0.0.1:1080".to_owned()
 }
 
-/// Minimal SOCKS5 CONNECT handler forwarding target + stream as Trojan tail over UDS.
-async fn handle_socks5_conn(
-    mut client: TcpStream,
-    sock_path: PathBuf,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn socks5_handshake(
+    client: &mut TcpStream,
+) -> Result<TargetAddr, Box<dyn std::error::Error + Send + Sync>> {
     // 1. Greeting: VER(0x05) NMETHODS METHODS...
     let mut hdr = [0u8; 2];
     client.read_exact(&mut hdr).await?;
@@ -79,12 +86,25 @@ async fn handle_socks5_conn(
     let mut port_buf = [0u8; 2];
     client.read_exact(&mut port_buf).await?;
     let port = u16::from_be_bytes(port_buf);
-    let target = TargetAddr { addr, port };
+    Ok(TargetAddr { addr, port })
+}
+
+/// Minimal SOCKS5 CONNECT handler forwarding target + stream as Trojan tail over UDS.
+async fn handle_socks5_conn(
+    mut client: TcpStream,
+    sock_path: PathBuf,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let target = tokio::time::timeout(HANDSHAKE_TIMEOUT, socks5_handshake(&mut client))
+        .await
+        .map_err(|_| "SOCKS5 handshake timed out")??;
 
     // 3. Connect to trojan-rs local-inbound UDS and send Trojan tail header.
     #[cfg(unix)]
     {
-        let mut upstream = tokio::net::UnixStream::connect(&sock_path).await?;
+        let mut upstream =
+            tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::UnixStream::connect(&sock_path))
+                .await
+                .map_err(|_| "upstream UDS connect timed out")??;
         let mut tail = Vec::with_capacity(32);
         tail.push(Command::Connect as u8);
         match &target.addr {
@@ -106,14 +126,17 @@ async fn handle_socks5_conn(
         }
         tail.extend_from_slice(&target.port.to_be_bytes());
         tail.extend_from_slice(&[0x0d, 0x0a]);
-        upstream.write_all(&tail).await?;
-        upstream.flush().await?;
-
-        // SOCKS5 success reply (BND.ADDR = 0.0.0.0:0).
-        client
-            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
-        client.flush().await?;
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            upstream.write_all(&tail).await?;
+            upstream.flush().await?;
+            // SOCKS5 success reply (BND.ADDR = 0.0.0.0:0).
+            client
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await?;
+            client.flush().await
+        })
+        .await
+        .map_err(|_| "SOCKS5 reply timed out")??;
 
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
         Ok(())
@@ -147,6 +170,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let sock_path = PathBuf::from(sock_path);
     let listen_addr: SocketAddr = cfg.listen.parse()?;
     let listener = TcpListener::bind(listen_addr).await?;
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+    let mut join_set = JoinSet::new();
 
     // Monitor stdin lifelink pipe: EOF causes clean self-exit.
     let (shut_tx, mut shut_rx) = tokio::sync::watch::channel(false);
@@ -164,16 +189,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     });
 
     loop {
+        while join_set.try_join_next().is_some() {}
+        let permit = tokio::select! {
+            _ = shut_rx.changed() => break,
+            p = conn_sem.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+        };
         tokio::select! {
             _ = shut_rx.changed() => break,
             res = listener.accept() => {
                 let Ok((stream, _peer)) = res else { break };
                 let sock = sock_path.clone();
-                tokio::spawn(async move {
+                join_set.spawn(async move {
+                    let _permit = permit;
                     let _ = handle_socks5_conn(stream, sock).await;
                 });
             }
         }
     }
+
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
+        while join_set.join_next().await.is_some() {}
+    })
+    .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn socks5_handshake_rejects_bad_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").await;
+        assert!(listener.is_ok());
+        let Ok(listener) = listener else { return };
+        let Ok(addr) = listener.local_addr() else { return };
+
+        let client_task = tokio::spawn(async move {
+            if let Ok(mut s) = TcpStream::connect(addr).await {
+                let _ = s.write_all(&[0x04, 0x01, 0x00]).await;
+            }
+        });
+
+        let Ok((mut server, _)) = listener.accept().await else { return };
+        let res = socks5_handshake(&mut server).await;
+        assert!(res.is_err());
+        let _ = client_task.await;
+    }
+
+    #[tokio::test]
+    async fn socks5_handshake_parses_ipv4_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await;
+        assert!(listener.is_ok());
+        let Ok(listener) = listener else { return };
+        let Ok(addr) = listener.local_addr() else { return };
+
+        let client_task = tokio::spawn(async move {
+            if let Ok(mut s) = TcpStream::connect(addr).await {
+                let _ = s.write_all(&[0x05, 0x01, 0x00]).await;
+                let mut reply = [0u8; 2];
+                let _ = s.read_exact(&mut reply).await;
+                assert_eq!(reply, [0x05, 0x00]);
+                // CONNECT 127.0.0.1:443
+                let _ = s
+                    .write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x01, 0xbb])
+                    .await;
+            }
+        });
+
+        let Ok((mut server, _)) = listener.accept().await else { return };
+        let res = socks5_handshake(&mut server).await;
+        assert!(res.is_ok());
+        if let Ok(target) = res {
+            assert_eq!(target.port, 443);
+            assert!(matches!(target.addr, Address::Ipv4(ip) if ip == std::net::Ipv4Addr::LOCALHOST));
+        }
+        let _ = client_task.await;
+    }
 }
